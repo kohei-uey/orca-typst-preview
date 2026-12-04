@@ -1,0 +1,8 @@
+export { EditorView, keymap, Decoration, hoverTooltip, ViewPlugin } from '@codemirror/view'
+export { EditorState, Compartment, StateEffect, StateField } from '@codemirror/state'
+export { basicSetup } from 'codemirror'
+export { StreamLanguage, syntaxHighlighting, defaultHighlightStyle, HighlightStyle, indentUnit, foldService } from '@codemirror/language'
+export { oneDarkHighlightStyle } from '@codemirror/theme-one-dark'
+export { indentWithTab } from '@codemirror/commands'
+export { tags } from '@lezer/highlight'
+export { snippetCompletion } from '@codemirror/autocomplete'

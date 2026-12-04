@@ -1,0 +1,7 @@
+.orca/
+node_modules/
+tools/codemirror-bundle/package-lock.json
+*.pdf
+*.log
+.DS_Store
+Thumbs.db
