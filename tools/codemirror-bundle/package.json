@@ -4,7 +4,7 @@
   "description": "Builds editor/vendor/codemirror.mjs, the CodeMirror 6 bundle the Editor | PDF view loads.",
   "type": "module",
   "scripts": {
-    "build": "esbuild entry.js --bundle --format=esm --minify --legal-comments=eof --outfile=../../editor/vendor/codemirror.mjs"
+    "build": "node build.js"
   },
   "dependencies": {
     "codemirror": "6.0.1",
