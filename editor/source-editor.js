@@ -4,7 +4,6 @@ import {
   indentWithTab, keymap, GutterMarker, lineNumberMarkers, RangeSet, setDiagnostics,
   StateEffect, StateField, StreamLanguage, syntaxHighlighting, tags
 } from './vendor/codemirror.mjs'
-import { typstCompletions } from './completions.js'
 import { typstMode } from './typst-mode.js'
 import { typstTools } from './typst-tools.js'
 
@@ -94,7 +93,6 @@ export function createSourceEditor(parent, { text, readOnly, onChange, getProjec
         indentUnit.of('  '),
         StreamLanguage.define(typstMode),
         EditorView.lineWrapping,
-        EditorState.languageData.of(() => [{ autocomplete: typstCompletions(getProject) }]),
         flashField,
         typstTools(getProject),
         lineMarkField,
