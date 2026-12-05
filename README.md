@@ -17,7 +17,7 @@ orca plugin install https://github.com/kohei-uey/orca-typst-preview --approve
 
 ## Features
 
-- Rebuilds on save and on any project file change on disk, like `typst watch`; optionally as you type, from unsaved edits. Stale builds are cancelled.
+- Rebuilds on save and on any project file change on disk through `typst watch`.
 - Multi-file projects: finds the main file via `#include`/`#import`, a `// typst-root: main.typ` comment, or the toolbar switcher.
 - Errors are underlined in the editor and listed under the build status; the last good PDF stays on screen.
 - Typst syntax highlighting, completion, citation and label cards on hover, find in PDF, and a document outline.
@@ -26,7 +26,6 @@ orca plugin install https://github.com/kohei-uey/orca-typst-preview --approve
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `compileMode` | `onSave` | `onSave`: on save and disk changes (like `typst watch`). `onType`: also while typing. Recompile (Ctrl+Enter) always builds. |
 | `typstPath` | | Path to `typst` |
 
 The look follows [DESIGN.md](DESIGN.md).

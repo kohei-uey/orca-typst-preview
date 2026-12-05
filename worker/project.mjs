@@ -91,7 +91,7 @@ function resolveTypstPath(rawPath, currentFile, typstRoot) {
 
 export async function scanProject(build) {
   const typstRoot = build.typstRoot ?? build.projectDir ?? build.rootDir
-  const read = async (file) => build.overlays.get(file) ?? (await readFile(file, 'utf8').catch(() => null))
+  const read = (file) => readFile(file, 'utf8').catch(() => null)
   const outline = []
   const labels = []
   const bibFiles = new Set()

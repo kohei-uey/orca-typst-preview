@@ -38,17 +38,6 @@ async function withText(input, text) {
   return { ...input, textId: uploadId }
 }
 
-let sending = Promise.resolve()
-function sendText() {
-  const run = sending.then(async () => {
-    if (app.sessionId) {
-      await request('typst.update', await withText({ sessionId: app.sessionId }, app.doc.value))
-    }
-  })
-  sending = run.catch(() => {})
-  return run
-}
-
 const viewer = createViewer({
   scroller: els.viewer,
   pageInput: els.pageInput,
@@ -332,30 +321,9 @@ async function poll() {
   }
 }
 
-let updateTimer = 0
-let projectTimer = 0
-function textChanged() {
-  clearTimeout(updateTimer)
-  updateTimer = setTimeout(async () => {
-    if (!app.sessionId) return
-    try {
-      await sendText()
-      clearTimeout(projectTimer)
-      projectTimer = setTimeout(() => void refreshProject(), 1000)
-    } catch (e) {
-      if (String(e.message).includes('session_lost')) {
-        app.sessionId = null
-        if (await attach()) void poll()
-      }
-    }
-  }, 120)
-}
-
 async function recompile() {
   if (!app.sessionId) return
-  clearTimeout(updateTimer)
   try {
-    await sendText()
     applyState(await request('typst.compile', { sessionId: app.sessionId }))
   } catch (e) {
     notice('Could not recompile', e.message, 5000)
@@ -664,13 +632,12 @@ async function start() {
       text: app.doc.value,
       readOnly: app.doc.readOnly,
       getProject: () => app.project,
-      onChange: (text) => { app.doc.change(text); textChanged() }
+      onChange: (text) => app.doc.change(text)
     })
-    app.doc.onReplace((text) => { app.editor.replace(text); textChanged() })
+    app.doc.onReplace((text) => app.editor.replace(text))
     requestAnimationFrame(() => app.editor.focus())
   } else {
     app.doc = await orca.document.session()
-    app.doc.onReplace(() => textChanged())
   }
   if (await attach()) void poll()
 }

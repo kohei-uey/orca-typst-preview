@@ -8,7 +8,7 @@ const rootDir = fileURLToPath(new URL('./fixtures/project/', import.meta.url))
 const root = path.join(rootDir, 'main.typ')
 
 test('scans Typst headings and #include files in document order', async () => {
-  const project = await scanProject({ root, rootDir, overlays: new Map() })
+  const project = await scanProject({ root, rootDir })
   assert.deepEqual(
     project.outline.map((entry) => [entry.level, entry.title]),
     [
@@ -22,7 +22,7 @@ test('scans Typst headings and #include files in document order', async () => {
 })
 
 test('extracts label contexts for headings and figures', async () => {
-  const project = await scanProject({ root, rootDir, overlays: new Map() })
+  const project = await scanProject({ root, rootDir })
   const byName = Object.fromEntries(project.labels.map((label) => [label.name, label.context]))
   assert.equal(byName['sec:intro'], 'heading: Introduction')
   assert.equal(byName['fig:plot'], 'figure: A plot of results')
@@ -30,27 +30,13 @@ test('extracts label contexts for headings and figures', async () => {
 })
 
 test('reads bibliography entries from referenced .bib files', async () => {
-  const project = await scanProject({ root, rootDir, overlays: new Map() })
+  const project = await scanProject({ root, rootDir })
   const knuth = project.citations.find((entry) => entry.key === 'knuth1984')
   assert.equal(knuth.year, '1984')
   assert.equal(knuth.venue, 'Addison-Wesley')
   assert.equal(knuth.title, 'The TeXbook')
   const lamport = project.citations.find((entry) => entry.key === 'lamport1986')
   assert.equal(lamport.venue, 'Journal of Examples')
-})
-
-test('unsaved overlays replace files on disk during project scan', async () => {
-  const chapter = path.join(rootDir, 'chapter.typ')
-  const overlays = new Map([[chapter, '=== Rewritten Subsection <sec:new>\n#heading(level: 4)[Deep]\n']])
-  const project = await scanProject({ root, rootDir, overlays })
-  assert.deepEqual(
-    project.outline.map((entry) => [entry.level, entry.title]),
-    [
-      [1, 'Introduction'],
-      [3, 'Rewritten Subsection'],
-      [4, 'Deep']
-    ]
-  )
 })
 
 test('strips line comments, nested block comments and raw code blocks while keeping line counts', () => {

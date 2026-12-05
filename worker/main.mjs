@@ -1,18 +1,16 @@
-// Typst Preview worker: manages builds (long-lived `typst watch` on save, `typst compile` for
-// onType/Recompile), sessions, chunked PDF streaming, and workspace file discovery.
+// Typst Preview worker: manages long-lived `typst watch` builds on saved files,
+// sessions, chunked PDF streaming, and workspace file discovery.
 import { createHash, randomUUID } from 'node:crypto'
 import { watch } from 'node:fs'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { compileDocument } from './compile.mjs'
 import { findMains, inside, pathKey, resolveRoot, samePath, scanTypst } from './discover.mjs'
 import { scanProject } from './project.mjs'
-import { detectTypst } from './tools.mjs'
+import { detectTypst, installCommand, missingTypstMessage } from './tools.mjs'
 import { startWatch } from './watch.mjs'
 
 const CHUNK_BYTES = 600 * 1024
-const DEBOUNCE_MS = 200
 const CACHE_ROOT = path.join(
   process.platform === 'win32'
     ? process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
@@ -22,7 +20,6 @@ const CACHE_ROOT = path.join(
   'orca-typst-preview'
 )
 const PINS_FILE = path.join(CACHE_ROOT, 'pins.json')
-const DEFAULTS = { compileMode: 'onSave', typstPath: '' }
 const hash = (text) => createHash('sha256').update(text).digest('hex')
 const coded = (code, message) => Object.assign(new Error(message), { code })
 const stops = new Set()
@@ -35,13 +32,9 @@ export async function deactivate() {
 
 /** @param {import('orca/worker').OrcaWorkerApi} orca */
 export default async function activate(orca) {
-  const readSettings = async () => ({
-    ...DEFAULTS,
-    ...Object.fromEntries(Object.entries(await orca.settings.get()).filter(([, v]) => v != null))
-  })
-  let settings = await readSettings()
-  const typing = () => settings.compileMode === 'onType'
-  let typst = await detectTypst(settings.typstPath)
+  const readTypstPath = async () => (await orca.settings.get())?.typstPath ?? ''
+  let typstPath = await readTypstPath()
+  let typst = await detectTypst(typstPath)
   orca.log(`node ${process.version}; typst ${typst.typst ?? 'not found'}`)
 
   const builds = new Map()
@@ -53,12 +46,13 @@ export default async function activate(orca) {
   const pins = JSON.parse(await readFile(PINS_FILE, 'utf8').catch(() => '{}'))
 
   orca.settings.onDidChange(async () => {
-    const before = settings
-    settings = await readSettings()
-    if (settings.typstPath !== before.typstPath) typst = await detectTypst(settings.typstPath)
-    if (settings.typstPath === before.typstPath && settings.compileMode === before.compileMode) return
+    const nextPath = await readTypstPath()
+    if (nextPath === typstPath) return
+    typstPath = nextPath
+    typst = await detectTypst(typstPath)
     for (const build of builds.values()) {
-      stopWatch(build)
+      await stopWatch(build)
+      build.watchFailed = false
       scheduleBuild(build, 0, 'settings changed')
     }
   })
@@ -164,12 +158,10 @@ export default async function activate(orca) {
     const projectDir = workspace && inside(root, workspace.path) ? workspace.path : rootDir
     build = {
       key, root, rootDir, projectDir, workspace, cacheDir,
-      overlayDir: path.join(cacheDir, 'overlay'),
-      outDir: path.join(cacheDir, 'out'),
       watchDir: path.join(cacheDir, 'watch'),
       status: 'idle', startedAt: 0, version: 1, pdf: null, result: null,
-      compiling: false, queued: false, runAbort: null, watch: null, watchFailed: false,
-      overlays: new Map(), compiled: new Map(), saved: new Map(), sessions: new Set(), waiters: []
+      watch: null, watchFailed: false,
+      sessions: new Set(), waiters: [], trigger: 'watch'
     }
     build.watcher = watch(projectDir, { recursive: true }, (_, name) =>
       void diskChanged(build, name ? String(name) : '')
@@ -182,7 +174,6 @@ export default async function activate(orca) {
   function dropBuild(build) {
     clearTimeout(build.debounce)
     clearTimeout(build.linger)
-    build.runAbort?.abort()
     const exited = stopWatch(build)
     build.watcher.close()
     builds.delete(build.key)
@@ -194,11 +185,9 @@ export default async function activate(orca) {
     clearTimeout(build.debounce)
     build.debounce = setTimeout(() => {
       build.trigger = trigger
-      void runBuild(build)
+      void ensureWatch(build)
     }, delay)
   }
-
-  const watching = (build) => !typing() && typst.typst && !build.watchFailed
 
   function stopWatch(build) {
     const exited = build.watch?.stop()
@@ -206,11 +195,23 @@ export default async function activate(orca) {
     return exited
   }
 
+  const errorResult = (message, logTail = message, extra = {}) => ({
+    ok: false,
+    produced: false,
+    aborted: false,
+    pdfPath: null,
+    issues: [{ severity: 'error', file: null, line: null, column: null, message, hints: [], ...extra }],
+    logTail,
+    durationMs: 0
+  })
+
   async function finishBuild(build, result, trigger = build.trigger) {
     if (result.produced) {
       const bytes = await readFile(result.pdfPath).catch((e) => {
         const msg = `Could not read the PDF: ${e.message}`
-        const issue = { severity: 'error', file: null, line: null, column: null, message: msg, hints: [] }
+        const issue = {
+          severity: 'error', file: null, line: null, column: null, message: msg, hints: []
+        }
         result = { ...result, ok: false, produced: false, issues: [...result.issues, issue] }
         return null
       })
@@ -224,7 +225,16 @@ export default async function activate(orca) {
   }
 
   async function ensureWatch(build) {
-    if (build.watch) return
+    if (!builds.has(build.key) || build.watch) return
+    if (!typst.typst) {
+      const message = missingTypstMessage(typst.configured)
+      await finishBuild(
+        build,
+        errorResult(message, message, { code: 'typst-missing', install: installCommand() })
+      )
+      return
+    }
+    if (build.watchFailed) return
     const placeholder = (build.watch = { stop: async () => {} })
     const started = await startWatch({
       root: build.root,
@@ -237,53 +247,26 @@ export default async function activate(orca) {
         if (build.watch === placeholder || build.watch === started) build.watch = null
         build.watchFailed = true
         orca.log(`typst watch stopped: ${output.slice(-500)}`)
-        if (builds.has(build.key)) scheduleBuild(build, 0, 'typst watch stopped')
+        if (builds.has(build.key)) {
+          const msg = output.slice(-2000) || 'typst watch stopped unexpectedly.'
+          void finishBuild(build, errorResult(msg, output.slice(-16384)), 'typst watch stopped')
+        }
       }
     }).catch((e) => {
+      if (build.watch === placeholder) build.watch = null
       build.watchFailed = true
       orca.log(`typst watch did not start: ${e.message}`)
+      if (builds.has(build.key)) {
+        void finishBuild(
+          build,
+          errorResult(`typst watch did not start: ${e.message}`, String(e.stack ?? e)),
+          'typst watch failed'
+        )
+      }
       return null
     })
     if (build.watch !== placeholder) started?.stop()
     else build.watch = started
-    if (!started && builds.has(build.key)) void runBuild(build)
-  }
-
-  async function runBuild(build) {
-    if (!builds.has(build.key)) return
-    if (watching(build) && build.trigger !== 'recompile') return ensureWatch(build)
-    if (build.compiling) {
-      build.queued = true
-      build.runAbort?.abort()
-      return
-    }
-    build.compiling = true
-    build.startedAt = Date.now()
-    build.queued = false
-    build.status = 'compiling'
-    const runAbort = (build.runAbort = new AbortController())
-    changed(build)
-    build.compiled = new Map(build.overlays)
-    const result = await compileDocument({
-      root: build.root, typstRoot: build.projectDir, typst: typst.typst,
-      configuredPath: typst.configured, outDir: build.outDir, overlayDir: build.overlayDir,
-      overlays: build.compiled, signal: runAbort.signal
-    }).catch((e) => ({
-      ok: false,
-      produced: false,
-      aborted: false,
-      durationMs: 0,
-      logTail: String(e.stack ?? e),
-      issues: [{
-        severity: 'error', file: null, line: null, column: null,
-        message: `Build crashed: ${e.message}`, hints: []
-      }]
-    }))
-    build.compiling = false
-    build.runAbort = null
-    if (!builds.has(build.key)) return
-    if (!result.aborted) await finishBuild(build, result)
-    if (build.queued) void runBuild(build)
   }
 
   function isSourceChange(build, name) {
@@ -292,7 +275,7 @@ export default async function activate(orca) {
       return false
     }
     const full = path.resolve(build.projectDir, name)
-    return !inside(full, build.outDir) && !samePath(full, build.root.replace(/\.[^.\\/]+$/, '.pdf'))
+    return !samePath(full, build.root.replace(/\.[^.\\/]+$/, '.pdf'))
   }
 
   async function diskChanged(build, name) {
@@ -302,17 +285,7 @@ export default async function activate(orca) {
     // typst reading a file can bump atime on Windows; ignore events older than the active build.
     if (info && (info.isDirectory() || info.mtimeMs < build.startedAt)) return
     if (!info && name === path.basename(build.projectDir)) return
-    if (build.overlays.has(full) || build.saved.has(full)) {
-      const disk = await readFile(full, 'utf8').catch(() => null)
-      if (disk !== null && disk === build.saved.get(full)) return
-      if (disk !== null && disk === build.overlays.get(full)) {
-        build.overlays.delete(full)
-        build.saved.set(full, disk)
-        if (build.compiled.get(full) === disk) return
-      } else build.saved.delete(full)
-    }
     if (build.watch) build.trigger = `changed on disk: ${name}`
-    else scheduleBuild(build, DEBOUNCE_MS, `changed on disk: ${name}`)
   }
 
   function sessionOf(id) {
@@ -327,9 +300,6 @@ export default async function activate(orca) {
     const build = session.build
     build.sessions.delete(session.id)
     for (const resolve of build.waiters.splice(0)) resolve()
-    if (![...build.sessions].some((id) => sessions.get(id)?.file === session.file)) {
-      build.overlays.delete(session.file)
-    }
     if (build.sessions.size === 0) {
       clearTimeout(build.linger)
       build.linger = setTimeout(() => build.sessions.size === 0 && dropBuild(build), 60_000)
@@ -350,16 +320,6 @@ export default async function activate(orca) {
       throw coded('invalid_params', 'The document text did not arrive in full; try again.')
     }
     return upload.parts.join('')
-  }
-
-  async function setOverlay(build, file, text) {
-    const disk = await readFile(file, 'utf8').catch(() => null)
-    const before = build.overlays.get(file) ?? disk
-    build.saved.delete(file)
-    if (disk === text) build.overlays.delete(file)
-    else build.overlays.set(file, text)
-    const stale = disk === text && build.compiled.has(file) && build.compiled.get(file) !== text
-    return { changed: before !== text, stale }
   }
 
   async function mainFor(file, workspace, choice) {
@@ -398,8 +358,7 @@ export default async function activate(orca) {
     const session = { id: randomUUID(), file, build, lastSeen: Date.now(), jump: null }
     sessions.set(session.id, session)
     build.sessions.add(session.id)
-    const { changed: edited } = await setOverlay(build, file, text)
-    if (edited || (!build.result && !build.compiling)) scheduleBuild(build, 0, `opened ${path.basename(file)}`)
+    if (!build.result && !build.watch) scheduleBuild(build, 0, `opened ${path.basename(file)}`)
     orca.log(`attached ${file} (main ${main.root})`)
     const pending = pendingJumps.get(pathKey(file))
     pendingJumps.delete(pathKey(file))
@@ -411,14 +370,6 @@ export default async function activate(orca) {
       main: { via: main.via, mains: main.mains },
       jump: pending ? { line: pending.line } : null
     }
-  })
-
-  orca.panels.handle('typst.update', async (input) => {
-    const session = sessionOf(input.sessionId)
-    const build = session.build
-    const { changed: edited, stale } = await setOverlay(build, session.file, takeText(input))
-    if (typing() ? edited : stale) scheduleBuild(build, DEBOUNCE_MS, `edited ${path.basename(session.file)}`)
-    return { ok: true }
   })
 
   orca.panels.handle('typst.wait', async ({ sessionId, since }, { signal }) => {
@@ -463,7 +414,9 @@ export default async function activate(orca) {
 
   orca.panels.handle('typst.compile', async ({ sessionId }) => {
     const build = sessionOf(sessionId).build
-    typst = await detectTypst(settings.typstPath)
+    typst = await detectTypst(typstPath)
+    await stopWatch(build)
+    build.watchFailed = false
     scheduleBuild(build, 0, 'recompile')
     return snapshot(build)
   })
@@ -482,10 +435,10 @@ export default async function activate(orca) {
   })
 
   orca.panels.handle('typst.project', async ({ sessionId }) => {
-    const session = sessionOf(sessionId)
-    const build = session.build
-    const key = `${build.version}|${build.overlays.get(session.file)?.length ?? -1}`
-    if (build.project?.key !== key) build.project = { key, data: await scanProject(build) }
+    const build = sessionOf(sessionId).build
+    if (build.project?.key !== build.version) {
+      build.project = { key: build.version, data: await scanProject(build) }
+    }
     return build.project.data
   })
 }

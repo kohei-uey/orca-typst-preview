@@ -21,15 +21,6 @@
   "contributes": {
     "settings": [
       {
-        "key": "compileMode",
-        "title": "When to compile",
-        "description": "On save (like typst watch): rebuild when you save or any project file changes on disk. As you type: also rebuild after each pause in typing. Recompile (Ctrl+Enter) always builds.",
-        "type": "string",
-        "default": "onSave",
-        "enum": ["onSave", "onType"],
-        "enumLabels": ["On save", "As you type"]
-      },
-      {
         "key": "typstPath",
         "title": "Typst executable path",
         "description": "Full path to the typst executable or a folder containing it, searched before PATH. Leave empty to use typst from PATH or standard install locations.",
