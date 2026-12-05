@@ -1,38 +1,24 @@
 // The PDF and Editor | PDF views of a `.typ` file. Orca owns the buffer; this frame reads it with
 // `orca.document.session()`, edits it in the split view, and sends its text to the Typst worker,
 // which compiles it (unsaved edits included) and streams back the PDF.
+import { renderLayout } from './layout.js'
 import { createViewer } from './viewer.js'
 
 const MODE = document.body.dataset.mode // 'pdf' | 'split'
+renderLayout(document.getElementById('app'), MODE)
+
 const $ = (id) => document.getElementById(id)
-const els = {
-  source: $('source'),
-  divider: $('divider'),
-  status: $('status'),
-  toolbar: document.querySelector('.toolbar'),
-  issuesToggle: $('issuesToggle'),
-  issues: $('issues'),
-  page: $('page'),
-  zoomOut: $('zoomOut'),
-  zoomIn: $('zoomIn'),
-  zoomLabel: $('zoomLabel'),
-  download: $('download'),
-  compile: $('compile'),
-  viewer: $('viewer'),
-  empty: $('empty'),
-  words: $('words'),
-  outlineToggle: $('outlineToggle'),
-  outline: $('outline'),
-  findToggle: $('findToggle'),
-  findBar: $('findBar'),
-  findInput: $('findInput'),
-  findCount: $('findCount'),
-  findPrev: $('findPrev'),
-  findNext: $('findNext'),
-  findClose: $('findClose'),
-  mainToggle: $('mainToggle'),
-  mainMenu: $('mainMenu')
-}
+const els = Object.fromEntries(
+  [
+    'source', 'divider', 'status', 'mainToggle', 'mainName', 'mainMenu', 'page', 'pageInput', 'pageCount', 'zoomOut', 'zoomIn',
+    'zoomLabel', 'zoomGroup', 'recompile', 'emptyRecompile', 'more', 'moreMenu', 'outline', 'problems', 'findBar', 'findInput', 'findCount', 'findPrev', 'findNext',
+    'findClose', 'buildEdge', 'viewer', 'empty'
+  ].map((id) => [id, $(id)])
+)
+const menuItem = (action) => els.moreMenu.querySelector(`[data-action="${action}"]`)
+
+/** A build that ends sooner than this shows no progress at all. */
+const BUSY_DELAY_MS = 300
 
 const request = (name, input = {}, timeoutMs = 30000) => orca.plugin.request(name, input, { timeoutMs })
 
@@ -72,157 +58,274 @@ function sendText() {
 
 const viewer = createViewer({
   scroller: els.viewer,
-  pageInput: $('pageInput'),
-  pageCount: $('pageCount'),
+  pageInput: els.pageInput,
+  pageCount: els.pageCount,
   zoomLabel: els.zoomLabel,
   onChange: () => {
-    els.empty.hidden = true
-    els.download.disabled = false
+    menuItem('save').ariaDisabled = 'false'
+    renderBuild()
   },
   onFind: (result) => showFindResult(result)
 })
 
 const app = {
   doc: null,
+  editor: null,
   sessionId: null,
   attaching: null,
   file: null,
   relToRoot: null,
   main: null,
   polling: false,
+  closed: false,
+  /** The worker's latest build snapshot. */
   state: null,
   since: 0,
   shownRev: 0,
   loadingRev: 0,
   bytes: null,
-  issuesOpen: false,
-  userToggledIssues: false,
-  editor: null,
   project: null,
   projectKey: null,
-  closed: false
+  /** Files to choose from when the text matched more than one. */
+  candidates: null,
+  /** A message that replaces the build status until it is cleared: { text, title }. */
+  notice: null,
+  problemsOpen: false,
+  userToggledProblems: false,
+  busyShown: false,
+  busyTimer: 0
 }
 
-// ------------------------------------------------------------------ messages
-
-function setEmpty(title, text) {
-  if (viewer.hasDocument) return
-  els.empty.hidden = false
-  els.empty.querySelector('.title').textContent = title
-  els.empty.querySelector('.muted').textContent = text ?? ''
-  els.empty.querySelector('.choices')?.remove()
-}
-
-function showBanner(message) {
-  if (message) console.warn(message)
-  els.viewer.querySelector('.banner')?.remove()
-  if (!message) return
-  const banner = document.createElement('p')
-  banner.className = 'banner'
-  banner.textContent = message
-  els.viewer.prepend(banner)
-}
-
-function setStatus(kind, text, title = '') {
-  els.status.className = `status ${kind}`
-  const label = document.createElement('span')
-  label.textContent = text
-  els.status.replaceChildren(label)
-  els.status.dataset.title = title || text
-  renderStatusTitle()
-}
-
-/** The status tooltip carries the full build details, plus the word count that narrow panes hide. */
-function renderStatusTitle() {
-  const words = els.words.hidden ? '' : els.words.textContent
-  els.status.title = [els.status.dataset.title, words].filter(Boolean).join('\n')
-}
-
-const formatMs = (ms) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`)
+const slashes = (file) => String(file).replace(/\\/g, '/')
+const baseName = (file) => slashes(file).replace(/^.*\//, '')
+const sameFile = (a, b) => slashes(a).toLowerCase() === slashes(b).toLowerCase()
+const formatMs = (ms) => (ms < 100 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`)
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
 
-// ------------------------------------------------------------------ reading position
+// ------------------------------------------------------------------ build state
 
-const placeKey = () => (app.file ? `place:${MODE}:${app.file}` : null)
-
-function savePlace() {
-  const key = placeKey()
-  if (!key) return
-  try {
-    const before = JSON.parse(localStorage.getItem(key) ?? 'null')
-    const split = MODE === 'split' ? parseFloat(document.getElementById('app').style.getPropertyValue('--split')) || null : null
-    const place = { pdf: viewer.getPlace() ?? before?.pdf ?? null, source: app.editor?.getPlace() ?? null, split, at: Date.now() }
-    if (!place.pdf && !place.source) return
-    localStorage.setItem(key, JSON.stringify(place))
-  } catch {
-    // Storage unavailable: positions are best-effort.
-  }
+/** Building, or fetching and painting the PDF the build produced: both read as "compiling". */
+function isBusy() {
+  const state = app.state
+  return !state || state.status === 'compiling' || (state.status === 'idle' && !state.result) || app.loadingRev !== 0
 }
 
-function restorePlace() {
-  let place = null
-  try {
-    place = JSON.parse(localStorage.getItem(placeKey()) ?? 'null')
-  } catch {
-    return
-  }
-  if (!place) return
-  if (place.pdf) viewer.setPlace(place.pdf)
-  if (place.split && app.applySplit) app.applySplit(place.split)
-  if (place.source && app.editor) app.editor.setPlace(place.source)
-}
-
-let placeTimer = 0
-function placeChanged() {
-  if (placeTimer) return
-  placeTimer = setTimeout(() => {
-    placeTimer = 0
-    savePlace()
-  }, 300)
-}
-
-function trackPlace() {
-  document.addEventListener('scroll', placeChanged, { capture: true, passive: true })
-  for (const type of ['keyup', 'pointerup']) document.addEventListener(type, placeChanged, true)
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') savePlace()
-  })
-  pruneStoredPlaces()
-}
-
-function pruneStoredPlaces() {
-  try {
-    const entries = []
-    for (let i = 0; i < localStorage.length; i += 1) {
-      const key = localStorage.key(i)
-      if (key?.startsWith('place:')) entries.push([key, JSON.parse(localStorage.getItem(key))?.at ?? 0])
+/** Shows "compiling" only once a build has run for BUSY_DELAY_MS, and hides it the moment it ends. */
+function syncBusy() {
+  if (isBusy()) {
+    if (!app.busyShown && !app.busyTimer) {
+      app.busyTimer = setTimeout(() => {
+        app.busyTimer = 0
+        app.busyShown = true
+        renderBuild()
+      }, BUSY_DELAY_MS)
     }
-    entries.sort((a, b) => b[1] - a[1])
-    for (const [key] of entries.slice(200)) localStorage.removeItem(key)
-  } catch {
-    // Ignore storage errors.
+  } else {
+    clearTimeout(app.busyTimer)
+    app.busyTimer = 0
+    app.busyShown = false
+  }
+  renderBuild()
+}
+
+function notice(text, title = '', ms = 0) {
+  app.notice = text ? { text, title } : null
+  if (title) console.warn(title)
+  renderBuild()
+  if (text && ms) {
+    const shown = app.notice
+    setTimeout(() => {
+      if (app.notice === shown) notice(null)
+    }, ms)
   }
 }
+
+const issuesOf = (severity) => (app.state?.result?.issues ?? []).filter((issue) => issue.severity === severity)
+
+/** Status, progress/stale edge and empty state, all from the one build state. */
+function renderBuild() {
+  const state = app.state
+  const result = state?.result
+  const errors = issuesOf('error')
+  const warnings = issuesOf('warning')
+  const stale = state?.status === 'failed' && viewer.hasDocument
+  const missing = errors.find((issue) => issue.code === 'typst-missing')
+  let kind = 'idle'
+  let text = ''
+  if (app.notice) {
+    kind = 'error'
+    text = app.notice.text
+  } else if (app.busyShown) {
+    kind = 'compiling'
+    text = 'Compiling…'
+  } else if (missing) {
+    kind = 'error'
+    text = 'Typst not found'
+  } else if (result && errors.length === 1) {
+    kind = 'error'
+    const [error] = errors
+    text = error.line && targetsThisFile(error) ? `Error on line ${error.line}` : error.file ? `Error in ${baseName(error.file)}` : 'Error'
+  } else if (result && errors.length > 1) {
+    kind = 'error'
+    text = plural(errors.length, 'error')
+  } else if (result && warnings.length) {
+    kind = 'warning'
+    text = plural(warnings.length, 'warning')
+  } else if (result) {
+    kind = 'ok'
+    text = formatMs(result.durationMs)
+  }
+  const status = els.status
+  status.dataset.state = kind
+  status.textContent = text
+  status.title = app.notice
+    ? app.notice.title || app.notice.text
+    : [
+        result && `Built in ${formatMs(result.durationMs)}`,
+        stale && 'Showing the last good build',
+        state && `Main file: ${slashes(state.root)}`,
+        (errors.length || warnings.length) && 'Click to show problems'
+      ]
+        .filter(Boolean)
+        .join('\n')
+  const clickable = Boolean(result?.issues.length)
+  status.classList.toggle('has-problems', clickable)
+  status.tabIndex = clickable ? 0 : -1
+  status.ariaExpanded = String(clickable && app.problemsOpen)
+
+  els.buildEdge.dataset.state = app.busyShown ? 'progress' : stale ? 'stale' : ''
+  const emptyAction = Boolean(missing) && !viewer.hasDocument
+  els.recompile.hidden = state?.status !== 'failed' || app.busyShown || emptyAction
+  els.emptyRecompile.hidden = !emptyAction || app.busyShown
+  els.zoomGroup.hidden = !viewer.hasDocument
+  renderEmpty(missing)
+}
+
+function renderEmpty(missing) {
+  const empty = els.empty
+  const choices = empty.querySelector('.empty-choices')
+  let title = ''
+  let text = ''
+  if (missing && !viewer.hasDocument) {
+    title = 'Typst not found'
+    text = 'Install Typst, or set “Typst executable path” in the plugin settings, then recompile.'
+  } else if (app.candidates) {
+    title = app.candidates.length ? 'Choose the file this view shows' : 'File not found'
+    text = app.candidates.length ? '' : 'No .typ file in your workspaces has this text. Save the file, then reopen this view.'
+  } else if (!viewer.hasDocument && app.state?.result && !app.state.rev && !app.busyShown) {
+    title = 'No PDF yet'
+    text = 'Fix the errors to see the document.'
+  }
+  empty.hidden = !title || viewer.hasDocument
+  empty.querySelector('.empty-title').textContent = title
+  empty.querySelector('.empty-text').textContent = text
+  empty.querySelector('.empty-text').hidden = !text
+  const command = empty.querySelector('.empty-command')
+  command.textContent = missing?.install ?? ''
+  command.hidden = !missing?.install || viewer.hasDocument
+  if (!app.candidates) choices.textContent = ''
+}
+
+function applyState(state) {
+  if (!state) return
+  if (state.jump) jumpToLine(state.jump.line)
+  if (app.notice && state.version !== app.state?.version) app.notice = null
+  app.state = state
+  app.since = state.version
+  if (state.result && state.status !== 'compiling') renderProblems(state.result)
+  if (state.status !== 'compiling' && app.projectKey !== state.version) {
+    app.projectKey = state.version
+    void refreshProject()
+  }
+  if (state.rev && state.rev !== app.shownRev && state.rev !== app.loadingRev) void loadPdf(state.rev, state.chunks, state.pdfSize)
+  syncBusy()
+}
+
+// ------------------------------------------------------------------ problems
+
+function targetsThisFile(issue) {
+  if (!app.relToRoot) return false
+  if (!issue.file) return app.relToRoot === app.state?.name
+  const file = slashes(issue.file).replace(/^\.\//, '')
+  return sameFile(file, app.relToRoot) || sameFile(file, app.file)
+}
+
+const isProjectFile = (file) => !/^(?:[A-Za-z]:)?\//.test(slashes(file))
+
+function renderProblems(result) {
+  const issues = result.issues
+  // The empty state already explains a missing typst; other errors without a PDF open the list.
+  const explained = issues.some((issue) => issue.code === 'typst-missing')
+  if (!app.userToggledProblems) app.problemsOpen = !explained && issues.some((issue) => issue.severity === 'error') && !viewer.hasDocument
+  if (issues.length === 0) app.problemsOpen = false
+  els.problems.textContent = ''
+  if (app.state?.status === 'failed' && viewer.hasDocument) {
+    const header = document.createElement('div')
+    header.className = 'problems-header'
+    header.textContent = 'Showing the last good build'
+    els.problems.append(header)
+  }
+  for (const issue of issues) {
+    const here = issue.line && targetsThisFile(issue) && app.editor
+    const elsewhere = !here && issue.line && issue.file && isProjectFile(issue.file)
+    const row = document.createElement(here || elsewhere ? 'button' : 'div')
+    row.className = 'problem'
+    row.dataset.severity = issue.severity
+    const add = (className, text) => {
+      const part = document.createElement('span')
+      part.className = className
+      part.textContent = text
+      row.append(part)
+    }
+    add('problem-dot', '')
+    add('problem-message', issue.message)
+    for (const hint of issue.hints ?? []) add('problem-hint', `Hint: ${hint}`)
+    const where = [issue.file && baseName(issue.file), issue.line].filter(Boolean).join(':')
+    if (where) add('problem-location', where)
+    if (here) row.addEventListener('click', () => app.editor.goToLine(issue.line, issue.column ?? 1))
+    if (elsewhere) row.addEventListener('click', () => void openSource(issue.file, issue.line))
+    if (row.tagName === 'BUTTON') row.type = 'button'
+    els.problems.append(row)
+  }
+  if (result.logTail) {
+    const log = document.createElement('details')
+    log.className = 'problems-log'
+    const summary = document.createElement('summary')
+    summary.textContent = 'Show compiler output'
+    const output = document.createElement('pre')
+    output.textContent = result.logTail
+    log.append(summary, output)
+    els.problems.append(log)
+  }
+  els.problems.hidden = !app.problemsOpen
+  app.editor?.showDiagnostics(issues.filter((issue) => issue.line && targetsThisFile(issue)))
+}
+
+els.status.addEventListener('click', () => {
+  if (!app.state?.result?.issues.length) return
+  app.userToggledProblems = true
+  renderProblems(app.state.result)
+  app.problemsOpen = !app.problemsOpen
+  els.problems.hidden = !app.problemsOpen
+  renderBuild()
+})
 
 // ------------------------------------------------------------------ session with the worker
 
 async function attach(choice) {
   if (app.attaching) return app.attaching
   app.attaching = (async () => {
-    setStatus('compiling', 'Finding this file in your workspaces…')
     const input = await withText({ ...choice }, app.doc.value)
     const answer = await request('typst.attach', input, 120000)
     if (!answer.sessionId) {
       showChoices(answer.candidates)
       return false
     }
+    app.candidates = null
     app.sessionId = answer.sessionId
-    const firstAttach = !app.file
     app.file = answer.file
-    if (firstAttach) restorePlace()
     app.relToRoot = answer.relToRoot
     app.main = answer.main
-    els.compile.disabled = false
     applyState(answer.state)
     renderMain()
     if (answer.jump) jumpToLine(answer.jump.line)
@@ -231,8 +334,7 @@ async function attach(choice) {
   try {
     return await app.attaching
   } catch (error) {
-    setStatus('failed', 'Could not start the preview')
-    showBanner(error.message)
+    notice('Could not start', error.message)
     return false
   } finally {
     app.attaching = null
@@ -240,26 +342,21 @@ async function attach(choice) {
 }
 
 function showChoices(candidates) {
-  setStatus('', 'Which file is this?')
-  els.empty.hidden = false
-  els.empty.querySelector('.title').textContent = candidates.length ? 'Which file is this?' : 'File not found'
-  els.empty.querySelector('.muted').textContent = candidates.length
-    ? 'Orca does not tell plugin editors where a file lives, and this text matches more than one file (or has unsaved edits). Pick it:'
-    : 'No .typ file in your workspaces matches this text. Save the file, then reopen this view.'
-  els.empty.querySelector('.choices')?.remove()
-  const list = document.createElement('div')
-  list.className = 'choices'
+  app.candidates = candidates
+  renderBuild()
+  const list = els.empty.querySelector('.empty-choices')
+  list.textContent = ''
   for (const candidate of candidates) {
     const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'empty-choice'
     button.textContent = candidate.label
     button.title = candidate.path
     button.addEventListener('click', async () => {
-      list.remove()
       if (await attach({ path: candidate.path, workspaceId: candidate.workspaceId })) void poll()
     })
     list.append(button)
   }
-  els.empty.append(list)
 }
 
 async function poll() {
@@ -277,10 +374,7 @@ async function pollLoop() {
     const sessionId = app.sessionId
     try {
       const state = await request('typst.wait', { sessionId, since: app.since }, 60000)
-      if (app.lostContact) {
-        app.lostContact = false
-        showBanner('')
-      }
+      if (app.notice?.text === 'Disconnected') app.notice = null
       if (sessionId === app.sessionId) applyState(state)
     } catch (error) {
       if (app.closed) return
@@ -291,8 +385,7 @@ async function pollLoop() {
         return
       }
       if (error.code !== 'timeout') {
-        app.lostContact = true
-        showBanner(`Lost contact with the Typst worker: ${error.message}`)
+        notice('Disconnected', `Lost contact with the Typst worker: ${error.message}`)
         await new Promise((resolve) => setTimeout(resolve, 2000))
       }
     }
@@ -323,13 +416,11 @@ async function recompile() {
     await sendText()
     applyState(await request('typst.compile', { sessionId: app.sessionId }))
   } catch (error) {
-    showBanner(error.message)
+    notice('Could not recompile', error.message, 5000)
   }
 }
 
 // ------------------------------------------------------------------ main file
-
-const baseName = (file) => slashes(file).replace(/^.*\//, '')
 
 /** Relative path from this file's folder to `file`, for labels. */
 function fromHere(file) {
@@ -340,53 +431,50 @@ function fromHere(file) {
   return [...here.slice(common).map(() => '..'), ...there.slice(common)].join('/')
 }
 
-/** The chip naming the main file: shown only when this file is, or could be, part of another document. */
+/** The main-file switcher: only when this file is, or could be, part of another document. */
 function renderMain() {
   const main = app.main
   const root = app.state?.root
-  const standalone = root && slashes(root).toLowerCase() === slashes(app.file).toLowerCase()
+  const standalone = root && sameFile(root, app.file)
   els.mainToggle.hidden = !main || (standalone && main.mains.length === 0 && main.via !== 'pinned')
-  if (els.mainToggle.hidden) return
-  els.mainToggle.textContent = standalone ? 'standalone' : `in ${baseName(root)}`
-  const how = { comment: 'set by its typst-root comment', pinned: 'picked by you', auto: 'it includes this file', self: 'nothing includes this file' }[main.via]
-  els.mainToggle.title = standalone
-    ? `Compiling this file on its own (${how}). Click to change.`
-    : `Compiling ${fromHere(root)} (${how}). Click to change.`
-}
-
-function renderMainMenu() {
   const menu = els.mainMenu
   menu.textContent = ''
-  const current = slashes(app.state?.root ?? '').toLowerCase()
-  const add = (label, where, choice, checked) => {
+  if (els.mainToggle.hidden) return
+  els.mainName.textContent = baseName(root)
+  els.mainToggle.title = `Compiling ${fromHere(root)}`
+  if (main.via === 'comment') {
+    const note = document.createElement('div')
+    note.className = 'menu-note'
+    note.textContent = 'Set by a typst-root comment in this file'
+    menu.append(note)
+    return
+  }
+  const pinned = main.via === 'pinned'
+  const add = (label, hint, choice, checked) => {
     const button = document.createElement('button')
-    button.className = 'item'
+    button.type = 'button'
+    button.className = 'menu-item'
     button.setAttribute('role', 'menuitemradio')
-    button.setAttribute('aria-checked', String(checked))
-    button.textContent = `${checked ? '✓ ' : ' '}${label}`
-    if (where) {
-      const span = document.createElement('span')
-      span.className = 'where'
-      span.textContent = where
-      button.append(span)
+    button.ariaChecked = String(checked)
+    const name = document.createElement('span')
+    name.className = 'menu-label'
+    name.textContent = label
+    button.append(name)
+    if (hint) {
+      const where = document.createElement('span')
+      where.className = 'menu-hint'
+      where.textContent = hint
+      button.append(where)
     }
     button.addEventListener('click', () => {
-      closeMainMenu()
+      menu.hidePopover()
       void switchMain(choice)
     })
     menu.append(button)
   }
-  const pinned = app.main.via === 'pinned'
-  if (app.main.via === 'comment') {
-    const note = document.createElement('div')
-    note.className = 'empty-note'
-    note.textContent = 'This file names its main file in a typst-root comment.'
-    menu.append(note)
-    return
-  }
-  add('Automatic', app.main.mains[0] ? fromHere(app.main.mains[0]) : 'this file', 'auto', !pinned)
-  for (const file of app.main.mains) add(baseName(file), fromHere(file), file, pinned && slashes(file).toLowerCase() === current)
-  add('This file alone', '', app.file, pinned && slashes(app.file).toLowerCase() === current)
+  add('Automatic', main.mains[0] ? fromHere(main.mains[0]) : 'this file', 'auto', !pinned)
+  for (const file of main.mains) add(baseName(file), fromHere(file), file, pinned && sameFile(file, root))
+  add('This file alone', '', app.file, pinned && sameFile(app.file, root))
 }
 
 async function switchMain(choice) {
@@ -396,135 +484,7 @@ async function switchMain(choice) {
   if (await attach({ path: app.file, main: choice })) void poll()
 }
 
-function closeMainMenu() {
-  els.mainMenu.hidden = true
-  els.mainToggle.setAttribute('aria-expanded', 'false')
-}
-els.mainToggle.addEventListener('click', (event) => {
-  event.stopPropagation()
-  if (!els.mainMenu.hidden) return closeMainMenu()
-  renderMainMenu()
-  placePopover(els.mainMenu)
-  els.mainToggle.setAttribute('aria-expanded', 'true')
-  els.mainMenu.querySelector('button')?.focus()
-})
-document.addEventListener('click', (event) => {
-  if (!els.mainMenu.hidden && !els.mainMenu.contains(event.target)) closeMainMenu()
-})
-document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && !els.mainMenu.hidden) closeMainMenu()
-})
-
-// ------------------------------------------------------------------ build state
-
-function applyState(state) {
-  if (!state) return
-  if (state.jump) jumpToLine(state.jump.line)
-  app.state = state
-  app.since = state.version
-  const result = state.result
-  if (state.status === 'compiling' || (state.status === 'idle' && !result)) {
-    setStatus('compiling', 'Compiling…', `Compiling ${state.name}…\n${state.root}`)
-  } else if (result) {
-    const errors = result.issues.filter((issue) => issue.severity === 'error').length
-    const warnings = result.issues.filter((issue) => issue.severity === 'warning').length
-    const time = formatMs(result.durationMs)
-    const summary =
-      state.status === 'ok'
-        ? `Compiled in ${time}`
-        : state.status === 'warnings'
-          ? `Compiled (${plural(warnings, 'warning')}) in ${time}`
-          : errors
-            ? `Build failed (${plural(errors, 'error')})`
-            : 'Build failed'
-    const title = `${summary}\n${state.root}\nRoot: ${state.typstRoot}\nOutput: ${state.outDir}`
-    setStatus(state.status, state.status === 'failed' ? 'Failed' : time, title)
-    renderIssues(result)
-    if (!state.rev && !viewer.hasDocument) setEmpty('The build produced no PDF', 'See the diagnostics above.')
-  }
-  if (state.status !== 'compiling' && app.projectKey !== state.version) {
-    app.projectKey = state.version
-    void refreshProject()
-  }
-  if (state.rev && state.rev !== app.shownRev && state.rev !== app.loadingRev) {
-    void loadPdf(state.rev, state.chunks, state.pdfSize)
-  }
-}
-
-const slashes = (file) => String(file).replace(/\\/g, '/')
-
-function issueTargetsThisFile(issue) {
-  if (!app.relToRoot) return false
-  if (!issue.file) return app.relToRoot === app.state?.name
-  const file = slashes(issue.file).replace(/^\.\//, '')
-  return file.toLowerCase() === slashes(app.relToRoot).toLowerCase() || file.toLowerCase() === slashes(app.file).toLowerCase()
-}
-
-function renderIssues(result) {
-  const issues = result?.issues ?? []
-  const errors = issues.filter((issue) => issue.severity === 'error').length
-  const warnings = issues.filter((issue) => issue.severity === 'warning').length
-  els.issuesToggle.hidden = !result
-  els.issuesToggle.className = `chip ${errors ? 'error' : warnings ? 'warning' : ''}`
-  els.issuesToggle.textContent = errors
-    ? warnings
-      ? `${plural(errors, 'error')}, ${plural(warnings, 'warning')}`
-      : plural(errors, 'error')
-    : warnings
-      ? plural(warnings, 'warning')
-      : 'Log'
-  els.issuesToggle.title = 'Show or hide diagnostics and raw output'
-  if (!app.userToggledIssues) app.issuesOpen = errors > 0
-
-  els.issues.textContent = ''
-  for (const issue of issues) {
-    const row = document.createElement('div')
-    row.className = `issue ${issue.severity}`
-    const dot = document.createElement('span')
-    dot.className = 'dot'
-    const body = document.createElement('div')
-    const where = document.createElement('div')
-    where.className = 'where'
-    const loc = issue.line ? (issue.column ? `line ${issue.line}:${issue.column}` : `line ${issue.line}`) : null
-    where.textContent = [issue.file, loc].filter(Boolean).join(', ') || issue.severity
-    const message = document.createElement('div')
-    message.className = 'message'
-    message.textContent = issue.message
-    body.append(where, message)
-    row.append(dot, body)
-    if (issue.line && issueTargetsThisFile(issue) && app.editor) {
-      row.classList.add('jump')
-      row.title = `Go to line ${issue.line}`
-      row.addEventListener('click', () => app.editor.goToLine(issue.line, issue.column ?? 1))
-    } else if (issue.line && issue.file && isProjectFile(issue.file)) {
-      row.classList.add('jump')
-      row.title = `Open ${issue.file} at line ${issue.line}`
-      row.addEventListener('click', () => void openSource(issue.file, issue.line))
-    }
-    els.issues.append(row)
-  }
-  if (result?.logTail) {
-    const details = document.createElement('details')
-    const summary = document.createElement('summary')
-    summary.textContent = 'Compiler output'
-    const pre = document.createElement('pre')
-    pre.textContent = result.logTail
-    details.append(summary, pre)
-    els.issues.append(details)
-  }
-  els.issues.hidden = !app.issuesOpen || !result
-  app.editor?.markErrors(
-    issues.filter((issue) => issue.severity === 'error' && issue.line && issueTargetsThisFile(issue)).map((issue) => issue.line)
-  )
-}
-
-els.issuesToggle.addEventListener('click', () => {
-  app.userToggledIssues = true
-  app.issuesOpen = !app.issuesOpen
-  els.issues.hidden = !app.issuesOpen
-})
-
-// ------------------------------------------------------------------ project: outline, words, completions
+// ------------------------------------------------------------------ project: outline, completions
 
 let projectTimer = 0
 function scheduleProjectRefresh() {
@@ -539,127 +499,137 @@ async function refreshProject() {
   } catch {
     return
   }
-  app.editor?.projectChanged()
-  const words = app.project.words ?? 0
-  els.words.hidden = !words
-  els.words.textContent = `${words.toLocaleString()} words`
-  els.words.title = 'Approximate word/character count in the document body (without math, code, or comments)'
-  renderStatusTitle()
-  if (!els.outline.hidden) renderOutline()
-}
-
-function renderOutline() {
-  const list = els.outline
-  list.textContent = ''
-  const items = app.project?.outline ?? []
-  if (items.length === 0) {
-    const note = document.createElement('div')
-    note.className = 'empty-note'
-    note.textContent = app.project ? 'No headings (= Heading) in this document.' : 'Reading the document…'
-    list.append(note)
-    return
-  }
-  const top = Math.min(...items.map((item) => item.level))
-  const seenTitles = new Map()
-  for (const item of items) {
-    const normTitle = item.title.replace(/\s+/g, ' ').trim().toLowerCase()
-    const occurrence = seenTitles.get(normTitle) ?? 0
-    seenTitles.set(normTitle, occurrence + 1)
-
-    const button = document.createElement('button')
-    button.className = 'item'
-    button.setAttribute('role', 'menuitem')
-    button.style.paddingLeft = `${10 + (item.level - top) * 14}px`
-    if (item.level === top) button.style.fontWeight = '600'
-    button.textContent = item.title
-    const rel = relToRoot(item.file)
-    if (rel.toLowerCase() !== String(app.relToRoot ?? '').toLowerCase()) {
-      const where = document.createElement('span')
-      where.className = 'where'
-      where.textContent = rel
-      button.append(where)
-    }
-    button.title = `${rel}, line ${item.line}`
-    button.addEventListener('click', () => {
-      closeOutline()
-      if (app.editor && rel.toLowerCase() === String(app.relToRoot ?? '').toLowerCase()) {
-        app.editor.goToLine(item.line)
-      } else if (app.editor) {
-        void openSource(rel, item.line)
-      }
-      void viewer.goToHeading(item.title, occurrence)
-    })
-    list.append(button)
-  }
+  if (els.outline.matches(':popover-open')) void renderOutline()
 }
 
 function relToRoot(file) {
   const rootDir = slashes(app.state?.root ?? '').replace(/\/[^/]*$/, '')
   const normalized = slashes(file)
-  return rootDir && normalized.toLowerCase().startsWith(`${rootDir.toLowerCase()}/`)
-    ? normalized.slice(rootDir.length + 1)
-    : normalized
+  return rootDir && normalized.toLowerCase().startsWith(`${rootDir.toLowerCase()}/`) ? normalized.slice(rootDir.length + 1) : normalized
 }
 
-/** Popovers open just below the toolbar, which wraps onto a second row in very narrow panes. */
-function placePopover(popover) {
-  popover.style.top = `${els.toolbar.offsetHeight + 2}px`
-  popover.hidden = false
+async function renderOutline() {
+  const list = els.outline
+  list.textContent = ''
+  const items = app.project?.outline ?? []
+  if (items.length === 0) {
+    const note = document.createElement('div')
+    note.className = 'menu-note'
+    note.textContent = app.project ? 'No headings yet' : 'Reading the document…'
+    list.append(note)
+    return
+  }
+  const top = Math.min(...items.map((item) => item.level))
+  const seen = new Map()
+  const rows = []
+  for (const item of items) {
+    const key = item.title.replace(/\s+/g, ' ').trim().toLowerCase()
+    const occurrence = seen.get(key) ?? 0
+    seen.set(key, occurrence + 1)
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'menu-item outline-item'
+    button.setAttribute('role', 'menuitem')
+    button.style.setProperty('--level', String(item.level - top))
+    const label = document.createElement('span')
+    label.className = 'menu-label'
+    label.textContent = item.title
+    const page = document.createElement('span')
+    page.className = 'menu-hint'
+    button.append(label, page)
+    rows.push({ button, page, item, occurrence })
+    const rel = relToRoot(item.file)
+    const here = sameFile(rel, app.relToRoot ?? '')
+    button.addEventListener('click', () => {
+      els.outline.hidePopover()
+      if (app.editor && here) app.editor.goToLine(item.line)
+      else if (app.editor) void openSource(rel, item.line)
+      void viewer.goToHeading(item.title, occurrence)
+    })
+    list.append(button)
+  }
+  // Pages come from the PDF's own outline. The current section is the first heading on the
+  // current page, or else the last one before it.
+  const current = viewer.currentPage
+  let active = null
+  for (const row of rows) {
+    const index = await viewer.headingPage(row.item.title, row.occurrence)
+    if (index === null) continue
+    row.page.textContent = `p. ${index + 1}`
+    if (index < current || (index === current && active?.index !== current)) active = { ...row, index }
+  }
+  active?.button.classList.add('is-current')
 }
 
-function openOutline() {
-  placePopover(els.outline)
-  els.outlineToggle.setAttribute('aria-expanded', 'true')
-  renderOutline()
-  els.outline.querySelector('button')?.focus()
+function toggleOutline() {
+  if (els.outline.matches(':popover-open')) return els.outline.hidePopover()
+  els.moreMenu.hidePopover()
+  void renderOutline()
+  els.outline.showPopover()
 }
-function closeOutline() {
-  els.outline.hidden = true
-  els.outlineToggle.setAttribute('aria-expanded', 'false')
+
+// ------------------------------------------------------------------ menus
+
+for (const [menu, invoker] of [[els.moreMenu, els.more], [els.outline, els.more], [els.mainMenu, els.mainToggle]]) {
+  menu.addEventListener('toggle', (event) => {
+    invoker.classList.toggle('is-active', event.newState === 'open')
+    if (event.newState === 'open') {
+      menu.querySelector('.menu-item:not([aria-disabled="true"])')?.focus()
+    } else if (menu.contains(document.activeElement) || document.activeElement === document.body) {
+      invoker.focus()
+    }
+  })
+  menu.addEventListener('keydown', (event) => {
+    const items = [...menu.querySelectorAll('.menu-item')].filter((item) => item.offsetParent && item.ariaDisabled !== 'true')
+    const at = items.indexOf(document.activeElement)
+    const next = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 }[event.key]
+    if (next === undefined || items.length === 0) return
+    event.preventDefault()
+    items[(next + items.length) % items.length].focus()
+  })
 }
-els.outlineToggle.addEventListener('click', (event) => {
-  event.stopPropagation()
-  if (els.outline.hidden) openOutline()
-  else closeOutline()
+
+const actions = {
+  find: () => openFind(),
+  outline: () => toggleOutline(),
+  recompile: () => void recompile(),
+  save: () => void savePdf()
+}
+els.moreMenu.addEventListener('click', (event) => {
+  const item = event.target.closest('[data-action]')
+  if (!item || item.ariaDisabled === 'true') return
+  if (item.dataset.action !== 'outline') els.moreMenu.hidePopover()
+  actions[item.dataset.action]()
 })
-document.addEventListener('click', (event) => {
-  if (!els.outline.hidden && !els.outline.contains(event.target)) closeOutline()
-})
-document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && !els.outline.hidden) closeOutline()
-})
+menuItem('save').ariaDisabled = 'true'
+if (!orca.files?.saveAs) menuItem('save').hidden = true
 
-// ------------------------------------------------------------------ navigation helpers
-
-function toast(message) {
-  document.querySelector('.toast')?.remove()
-  const note = document.createElement('div')
-  note.className = 'toast'
-  note.textContent = message
-  document.querySelector('.preview').append(note)
-  setTimeout(() => note.remove(), 3500)
+async function savePdf() {
+  if (!app.bytes || !orca.files?.saveAs) return
+  const name = (app.state?.name ?? 'document.typ').replace(/\.[^.]+$/, '.pdf')
+  try {
+    await orca.files.saveAs({ suggestedName: name, mimeType: 'application/pdf', data: app.bytes.slice().buffer })
+  } catch (error) {
+    notice('Could not save the PDF', error.message, 5000)
+  }
 }
 
-function isProjectFile(file) {
-  const name = slashes(file)
-  return !/^(?:[A-Za-z]:)?\//.test(name)
-}
+// ------------------------------------------------------------------ navigation
 
-function jumpToLine(line) {
-  if (app.editor) app.editor.flashLine(line)
-}
+const jumpToLine = (line) => app.editor?.flashLine(line)
 
 async function openSource(file, line) {
+  let problem = null
   try {
     const answer = await request('typst.open', { sessionId: app.sessionId, file, line })
-    if (answer.opened) toast(`Opened ${answer.rel}, line ${line}`)
-    else if (answer.reason === 'outside') toast(`${file}, line ${line} (outside this workspace)`)
-    else if (answer.reason === 'unsupported' || answer.reason === 'permission_denied' || answer.reason === 'capability_denied') {
-      toast(`${file}, line ${line}. To open it from here, allow the plugin to open files in Settings → Plugins.`)
-    } else toast(`${file}, line ${line}${answer.message ? ` (could not open it: ${answer.message})` : ''}`)
+    if (answer.reason === 'outside') problem = `${file} is outside this workspace.`
+    else if (['unsupported', 'permission_denied', 'capability_denied'].includes(answer.reason)) {
+      problem = `To open ${file} from here, allow the plugin to open files in Settings → Plugins.`
+    } else if (!answer.opened) problem = answer.message ?? `Could not open ${file}.`
   } catch (error) {
-    toast(`${file}, line ${line} (could not open it: ${error.message})`)
+    problem = error.message
   }
+  if (problem) notice(`Could not open ${baseName(file)}`, problem, 5000)
 }
 
 // ------------------------------------------------------------------ PDF transfer
@@ -672,6 +642,7 @@ function decodeInto(text, into, offset) {
 
 async function loadPdf(rev, chunks, size) {
   app.loadingRev = rev
+  syncBusy()
   try {
     const bytes = new Uint8Array(size)
     let offset = 0
@@ -683,11 +654,11 @@ async function loadPdf(rev, chunks, size) {
     app.bytes = bytes.slice()
     await viewer.show(bytes)
     app.shownRev = rev
-    showBanner('')
   } catch (error) {
-    if (error.code !== 'conflict') showBanner(`Could not load the PDF: ${error.message}`)
+    if (error.code !== 'conflict') notice('Could not show the PDF', error.message)
   } finally {
     if (app.loadingRev === rev) app.loadingRev = 0
+    syncBusy()
   }
 }
 
@@ -697,15 +668,15 @@ function showFindResult({ query, count, index, capped }) {
   if (!query.trim()) els.findCount.textContent = ''
   else if (!count) els.findCount.textContent = 'No matches'
   else els.findCount.textContent = `${index + 1} of ${count.toLocaleString()}${capped ? '+' : ''}`
-  els.findInput.classList.toggle('none', Boolean(query.trim()) && !count)
+  els.findInput.classList.toggle('no-match', Boolean(query.trim()) && !count)
   els.findPrev.disabled = els.findNext.disabled = count < 2
 }
 
 function openFind() {
   els.findBar.hidden = false
-  els.findToggle.setAttribute('aria-expanded', 'true')
-  const selected = window.getSelection()?.toString().trim()
-  if (selected && selected.length < 200 && els.viewer.contains(window.getSelection().anchorNode)) els.findInput.value = selected
+  const selection = window.getSelection()
+  const selected = selection?.toString().trim()
+  if (selected && selected.length < 200 && els.viewer.contains(selection.anchorNode)) els.findInput.value = selected
   els.findInput.focus()
   els.findInput.select()
   if (els.findInput.value) void viewer.find(els.findInput.value)
@@ -713,7 +684,6 @@ function openFind() {
 
 function closeFind() {
   els.findBar.hidden = true
-  els.findToggle.setAttribute('aria-expanded', 'false')
   void viewer.clearFind()
   els.viewer.focus()
 }
@@ -735,65 +705,57 @@ els.findInput.addEventListener('keydown', (event) => {
     closeFind()
   }
 })
-els.findToggle.addEventListener('click', () => (els.findBar.hidden ? openFind() : closeFind()))
 els.findPrev.addEventListener('click', () => viewer.findPrevious())
 els.findNext.addEventListener('click', () => viewer.findNext())
 els.findClose.addEventListener('click', closeFind)
 
 // ------------------------------------------------------------------ controls
 
-els.compile.addEventListener('click', () => void recompile())
+els.recompile.addEventListener('click', () => void recompile())
+els.emptyRecompile.addEventListener('click', () => void recompile())
 els.zoomIn.addEventListener('click', () => viewer.stepZoom(1))
 els.zoomOut.addEventListener('click', () => viewer.stepZoom(-1))
 els.zoomLabel.addEventListener('click', () => viewer.setZoom('fit'))
-els.download.addEventListener('click', async () => {
-  if (!app.bytes || !orca.files?.saveAs) return
-  const name = (app.state?.name ?? 'document.typ').replace(/\.[^.]+$/, '.pdf')
-  try {
-    await orca.files.saveAs({ suggestedName: name, mimeType: 'application/pdf', data: app.bytes.slice().buffer })
-  } catch (error) {
-    showBanner(`Could not save: ${error.message}`)
-  }
-})
-if (!orca.files?.saveAs) els.download.hidden = true
 
 window.addEventListener(
   'keydown',
   (event) => {
-    const mod = event.ctrlKey || event.metaKey
-    if (!mod) return
-    if (event.key === 'Enter') {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+    const key = event.key.toLowerCase()
+    const inEditor = app.editor?.hasFocus()
+    const handle = (run) => {
       event.preventDefault()
       event.stopPropagation()
-      void recompile()
-    } else if (!app.editor?.hasFocus() && !event.altKey && (event.key === 'f' || event.key === 'F')) {
-      event.preventDefault()
-      event.stopPropagation()
-      openFind()
-    } else if (!app.editor?.hasFocus() && (event.key === '=' || event.key === '+')) {
-      event.preventDefault()
-      viewer.stepZoom(1)
-    } else if (!app.editor?.hasFocus() && event.key === '-') {
-      event.preventDefault()
-      viewer.stepZoom(-1)
-    } else if (!app.editor?.hasFocus() && event.key === '0') {
-      event.preventDefault()
-      viewer.setZoom('fit')
+      run()
     }
+    if (key === 'enter') handle(() => void recompile())
+    else if (key === 'o' && event.shiftKey) handle(toggleOutline)
+    else if (inEditor || event.shiftKey) return
+    else if (key === 'f') handle(openFind)
+    else if (key === '=' || key === '+') handle(() => viewer.stepZoom(1))
+    else if (key === '-') handle(() => viewer.stepZoom(-1))
+    else if (key === '0') handle(() => viewer.setZoom('fit'))
   },
   true
 )
 
 function setupDivider() {
-  const rootEl = document.getElementById('app')
-  const saved = (() => {
-    try {
-      return Number(localStorage.getItem('split')) || 50
-    } catch {
-      return 50
-    }
-  })()
+  const rootEl = $('app')
+  let saved = 46
+  try {
+    saved = Number(localStorage.getItem('split')) || 46
+  } catch {
+    // Storage unavailable: use the default split.
+  }
+  const current = () => parseFloat(rootEl.style.getPropertyValue('--split')) || 46
   const apply = (percent) => rootEl.style.setProperty('--split', `${Math.min(80, Math.max(20, percent))}%`)
+  const store = () => {
+    try {
+      localStorage.setItem('split', String(current()))
+    } catch {
+      // Storage unavailable.
+    }
+  }
   apply(saved)
   let dragging = false
   els.divider.addEventListener('pointerdown', (event) => {
@@ -802,35 +764,34 @@ function setupDivider() {
     els.divider.setPointerCapture(event.pointerId)
   })
   els.divider.addEventListener('pointermove', (event) => {
-    if (!dragging) return
-    apply((event.clientX / window.innerWidth) * 100)
+    if (dragging) apply((event.clientX / window.innerWidth) * 100)
   })
   const stop = () => {
     if (!dragging) return
     dragging = false
     els.divider.classList.remove('dragging')
-    try {
-      localStorage.setItem('split', String(parseFloat(rootEl.style.getPropertyValue('--split'))))
-    } catch {
-      // Storage unavailable.
-    }
+    store()
   }
   els.divider.addEventListener('pointerup', stop)
   els.divider.addEventListener('pointercancel', stop)
-  els.divider.addEventListener('dblclick', () => apply(50))
-  els.divider.addEventListener('keydown', (event) => {
-    const current = parseFloat(rootEl.style.getPropertyValue('--split')) || 50
-    if (event.key === 'ArrowLeft') apply(current - 2)
-    if (event.key === 'ArrowRight') apply(current + 2)
+  els.divider.addEventListener('dblclick', () => {
+    apply(50)
+    store()
   })
-  return apply
+  els.divider.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowLeft') apply(current() - 2)
+    else if (event.key === 'ArrowRight') apply(current() + 2)
+    else return
+    store()
+  })
 }
 
 // ------------------------------------------------------------------ start
 
 async function start() {
+  syncBusy()
   if (MODE === 'split') {
-    app.applySplit = setupDivider()
+    setupDivider()
     const { createSourceEditor } = await import('./source-editor.js')
     app.doc = await orca.document.session({ debounceMs: 150 })
     app.editor = createSourceEditor(els.source, {
@@ -851,17 +812,12 @@ async function start() {
     app.doc = await orca.document.session()
     app.doc.onReplace(() => textChanged())
   }
-  trackPlace()
   if (await attach()) void poll()
 }
 
 window.addEventListener('pagehide', () => {
-  savePlace()
   app.closed = true
   if (app.sessionId) void request('typst.detach', { sessionId: app.sessionId }).catch(() => undefined)
 })
 
-start().catch((error) => {
-  setStatus('failed', 'Could not start')
-  showBanner(error.message)
-})
+start().catch((error) => notice('Could not start', error.message))

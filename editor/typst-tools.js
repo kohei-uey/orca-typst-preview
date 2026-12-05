@@ -1,6 +1,6 @@
-// Editing aids for Typst source: hover tooltips on `@label` / `@citation`, wavy underlines for
-// undefined `@keys`, and gutter folding for headings (`=`, `==`, ...) and `{ ... }` / `[ ... ]` blocks.
-import { Decoration, foldService, hoverTooltip, StateEffect, ViewPlugin } from './vendor/codemirror.mjs'
+// Editing aids for Typst source: hover cards on `@label` / `@citation`, and gutter folding for
+// headings (`=`, `==`, ...).
+import { foldService, hoverTooltip } from './vendor/codemirror.mjs'
 
 const REF_OR_CITE = /(^|[^A-Za-z0-9_\\])@([A-Za-z_](?:[A-Za-z0-9_.:-]*[A-Za-z0-9_-])?)/g
 
@@ -25,24 +25,39 @@ function bufferLabels(doc) {
   return labels
 }
 
-const firstAuthor = (author) => {
-  const first = (author ?? '').split(/\s+and\s+/)[0] ?? ''
-  return first.includes(',') ? first.split(',')[0].trim() : first.trim().split(/\s+/).pop() ?? ''
+/** "Fourier, Joseph" or "Joseph Fourier" → "J. Fourier". */
+const shortName = (name) => {
+  let last
+  let given
+  if (name.includes(',')) {
+    ;[last, given = ''] = name.split(',').map((part) => part.trim())
+  } else {
+    const words = name.split(/\s+/)
+    last = words.pop()
+    given = words.join(' ')
+  }
+  const initials = given.split(/[\s-]+/).filter(Boolean).map((part) => `${part[0]}.`)
+  return [...initials, last].join(' ')
 }
 
 const formatAuthors = (author) => {
-  const names = (author ?? '').split(/\s+and\s+/).filter(Boolean)
-  return names.length > 2 ? `${firstAuthor(author)} et al.` : names.map((name) => firstAuthor(name)).join(' and ')
+  const names = (author ?? '').split(/\s+and\s+/).map((name) => name.trim()).filter(Boolean)
+  return names.length > 2 ? `${shortName(names[0])} et al.` : names.map(shortName).join(' and ')
 }
 
+/** A card of lines; a line's content is text, or a list of text and `{ em }` parts. */
 function card(lines) {
   const dom = document.createElement('div')
-  dom.className = 'cm-typst-hover'
-  for (const [className, text] of lines) {
-    if (!text) continue
+  dom.className = 'hover-card'
+  for (const [className, content] of lines) {
+    if (!content) continue
     const line = document.createElement('div')
     line.className = className
-    line.textContent = text
+    for (const part of [content].flat()) {
+      if (!part) continue
+      if (typeof part === 'string') line.append(part)
+      else line.append(Object.assign(document.createElement('em'), { textContent: part.em }))
+    }
     dom.append(line)
   }
   return { dom }
@@ -54,8 +69,6 @@ const shortFile = (file) => String(file ?? '').split(/[\\/]/).pop()
  * @param {() => any} getProject  latest `typst.project` snapshot, or null
  */
 export function typstTools(getProject) {
-  const projectChanged = StateEffect.define()
-
   const hover = hoverTooltip((view, pos) => {
     const line = view.state.doc.lineAt(pos)
     const hit = keysIn(line.text).find((key) => pos >= line.from + key.from && pos <= line.from + key.to)
@@ -66,67 +79,26 @@ export function typstTools(getProject) {
     let content
     if (label) {
       content = card([
-        ['title', label.context ? label.context.slice(0, 240) : `<${hit.key}>`],
-        ['muted', `${shortFile(label.file)}:${label.line}`]
+        ['hover-card-title', hit.key],
+        ['hover-card-text', label.context.replace(/^(heading|figure): /, '').slice(0, 240)],
+        ['hover-card-meta', `${shortFile(label.file)}:${label.line}`]
       ])
     } else if (citation) {
       const who = formatAuthors(citation.author)
       content = card([
-        ['title', citation.title || hit.key],
-        ['', [who, citation.year].filter(Boolean).join(', ')],
-        ['muted', [citation.venue, citation.type].filter(Boolean).join('  ·  ')]
+        ['hover-card-title', hit.key],
+        ['hover-card-text', [who, citation.title && { em: citation.title }, citation.venue, citation.year].filter(Boolean).flatMap((part, i) => (i ? [', ', part] : [part])).concat('.')],
+        ['hover-card-meta', citation.file ? `${shortFile(citation.file)}:${citation.line}` : '']
       ])
     } else if (bufferLabels(view.state.doc).has(hit.key)) {
-      content = card([['title', `<${hit.key}>`], ['muted', 'Defined in this file.']])
+      content = card([['hover-card-title', hit.key], ['hover-card-meta', 'In this file']])
     } else {
-      content = card([
-        ['title warn', `Undefined reference or citation: @${hit.key}`],
-        ['muted', 'No matching <label> or bibliography entry found in the project.']
-      ])
+      content = card([['hover-card-title is-missing', `No label or bibliography entry @${hit.key}`]])
     }
     return { pos: line.from + hit.from, end: line.from + hit.to, above: true, create: () => content }
   })
 
-  const undefinedMark = Decoration.mark({ class: 'cm-undefined-key' })
-  function undefinedKeys(view) {
-    const project = getProject()
-    if (!project) return Decoration.none
-    const labels = new Set((project.labels ?? []).map((entry) => entry.name))
-    for (const name of bufferLabels(view.state.doc)) labels.add(name)
-    const citations = new Set((project.citations ?? []).map((entry) => entry.key))
-    const ranges = []
-    for (const { from, to } of view.visibleRanges) {
-      for (let pos = from; pos <= to; ) {
-        const line = view.state.doc.lineAt(pos)
-        for (const item of keysIn(line.text)) {
-          if (!labels.has(item.key) && !citations.has(item.key)) {
-            ranges.push(undefinedMark.range(line.from + item.from, line.from + item.to))
-          }
-        }
-        pos = line.to + 1
-      }
-    }
-    return Decoration.set(ranges, true)
-  }
-
-  const underline = ViewPlugin.fromClass(
-    class {
-      constructor(view) {
-        this.decorations = undefinedKeys(view)
-      }
-      update(update) {
-        if (update.docChanged || update.viewportChanged || update.transactions.some((tr) => tr.effects.some((effect) => effect.is(projectChanged)))) {
-          this.decorations = undefinedKeys(update.view)
-        }
-      }
-    },
-    { decorations: (plugin) => plugin.decorations }
-  )
-
-  return {
-    extensions: [hover, underline, foldService.of(foldTypst)],
-    projectChanged: () => projectChanged.of(null)
-  }
+  return [hover, foldService.of(foldTypst)]
 }
 
 /** Folds Typst headings (`=`, `==`, ...) down to the next heading of the same or higher level. */
