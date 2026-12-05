@@ -134,7 +134,7 @@ test('reports a missing typst executable as an error without running anything', 
   assert.equal(result.ok, false)
   assert.equal(result.produced, false)
   assert.equal(result.issues.length, 1)
-  assert.match(result.issues[0].message, /\(\/nowhere\/typst\) is not a typst executable/)
+  assert.match(result.issues[0].message, /Typst not found at “\/nowhere\/typst”/)
 })
 
 test('a newer edit aborts the running build', { skip }, async () => {

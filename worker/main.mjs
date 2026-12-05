@@ -21,6 +21,7 @@ const BUILD_LINGER_MS = 60_000
 const INDEX_TTL_MS = 20_000
 const TEXT_TTL_MS = 60_000
 const JUMP_TTL_MS = 60_000
+const DEBOUNCE_MS = 200
 const CACHE_ROOT = path.join(
   process.platform === 'win32'
     ? process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
@@ -30,7 +31,7 @@ const CACHE_ROOT = path.join(
   'orca-typst-preview'
 )
 const PINS_FILE = path.join(CACHE_ROOT, 'pins.json')
-const DEFAULTS = { compileMode: 'onSave', debounceMs: 250, typstPath: '', rootDir: '', fontPath: '', outDir: '' }
+const DEFAULTS = { compileMode: 'onSave', typstPath: '' }
 
 const hash = (text) => createHash('sha256').update(text).digest('hex')
 const coded = (code, message) => Object.assign(new Error(message), { code })
@@ -50,8 +51,8 @@ export default async function activate(orca) {
     return { ...DEFAULTS, ...Object.fromEntries(stored) }
   }
   let settings = await readSettings()
-  /** `onSave` builds when a file changes on disk, `onType` also while typing, `manual` only on Recompile. */
-  const mode = () => (['onSave', 'onType', 'manual'].includes(settings.compileMode) ? settings.compileMode : 'onSave')
+  /** `onSave` builds when a file changes on disk, `onType` also while typing. */
+  const typing = () => settings.compileMode === 'onType'
   let typst = await detectTypst(settings.typstPath)
   orca.log(`node ${process.version}; typst ${typst.typst ?? 'not found'}`)
   orca.settings.onDidChange(async () => {
@@ -152,22 +153,16 @@ export default async function activate(orca) {
 
   // ------------------------------------------------------------------ builds
 
-  const outDirOf = (build) =>
-    settings.outDir.trim() ? path.resolve(build.rootDir, settings.outDir.trim()) : path.join(build.cacheDir, 'out')
-  const typstRootOf = (build) => (settings.rootDir.trim() ? path.resolve(build.projectDir, settings.rootDir.trim()) : build.projectDir)
-
   function snapshot(build) {
     const r = build.result
     return {
       version: build.version,
       root: build.root,
-      typstRoot: build.typstRoot,
       name: path.basename(build.root),
       status: build.status,
       rev: build.pdf?.rev ?? 0,
       pdfSize: build.pdf?.bytes.length ?? 0,
       chunks: build.pdf ? Math.ceil(build.pdf.bytes.length / CHUNK_BYTES) : 0,
-      outDir: build.outDir,
       result: r && { ok: r.ok, produced: r.produced, durationMs: r.durationMs, issues: r.issues, logTail: r.logTail.slice(-8000) }
     }
   }
@@ -209,8 +204,8 @@ export default async function activate(orca) {
       sessions: new Set(),
       waiters: []
     }
-    build.outDir = outDirOf(build)
-    build.typstRoot = typstRootOf(build)
+    build.outDir = path.join(cacheDir, 'out')
+    build.typstRoot = build.projectDir
     build.watcher = watch(build.projectDir, { recursive: true }, (_event, filename) => void diskChanged(build, filename ? String(filename) : ''))
     build.watcher.on('error', (error) => orca.log(`watch error: ${error.message}`))
     builds.set(key, build)
@@ -252,8 +247,6 @@ export default async function activate(orca) {
     build.compiled = new Map(build.overlays)
     let result
     try {
-      build.outDir = outDirOf(build)
-      build.typstRoot = typstRootOf(build)
       result = await compileDocument({
         root: build.root,
         typstRoot: build.typstRoot,
@@ -262,7 +255,6 @@ export default async function activate(orca) {
         outDir: build.outDir,
         overlayDir: build.overlayDir,
         overlays: build.compiled,
-        fontPath: settings.fontPath,
         signal: runAbort.signal
       })
       if (result.produced) build.pdf = { rev: ++pdfRev, bytes: await readFile(result.pdfPath) }
@@ -272,7 +264,7 @@ export default async function activate(orca) {
         produced: false,
         aborted: false,
         durationMs: 0,
-        issues: [{ severity: 'error', file: null, line: null, column: null, message: `Build crashed: ${error.message}` }],
+        issues: [{ severity: 'error', file: null, line: null, column: null, message: `Build crashed: ${error.message}`, hints: [] }],
         logTail: String(error.stack ?? error)
       }
     }
@@ -314,7 +306,7 @@ export default async function activate(orca) {
         if (build.compiled.get(full) === disk) return
       } else build.saved.delete(full)
     }
-    if (mode() !== 'manual') scheduleBuild(build, Number(settings.debounceMs), `changed on disk: ${name}`)
+    scheduleBuild(build, DEBOUNCE_MS, `changed on disk: ${name}`)
   }
 
   // ------------------------------------------------------------------ sessions
@@ -384,9 +376,7 @@ export default async function activate(orca) {
       await mkdir(CACHE_ROOT, { recursive: true })
       await writeFile(PINS_FILE, JSON.stringify(pins, null, 1))
     }
-    const base = workspace?.path ?? path.dirname(file)
-    const typstRoot = settings.rootDir.trim() ? path.resolve(base, settings.rootDir.trim()) : base
-    const mains = workspace ? await findMains(file, await typstFiles(workspace), typstRoot) : []
+    const mains = workspace ? await findMains(file, await typstFiles(workspace), workspace.path) : []
     return { ...(await resolveRoot(file, { mains, pinned: pins[pathKey(file)] })), mains }
   }
 
@@ -410,7 +400,7 @@ export default async function activate(orca) {
     sessions.set(session.id, session)
     build.sessions.add(session.id)
     const { changed: edited } = await setOverlay(build, file, text)
-    if ((edited && mode() !== 'manual') || (!build.result && !build.compiling)) scheduleBuild(build, 0, `opened ${path.basename(file)}`)
+    if (edited || (!build.result && !build.compiling)) scheduleBuild(build, 0, `opened ${path.basename(file)}`)
     orca.log(`attached ${file} (main ${root})`)
     const pending = pendingJumps.get(pathKey(file))
     pendingJumps.delete(pathKey(file))
@@ -428,8 +418,8 @@ export default async function activate(orca) {
     const session = sessionOf(input.sessionId)
     const build = session.build
     const { changed: edited, stale } = await setOverlay(build, session.file, takeText(input))
-    if ((edited && mode() === 'onType') || (stale && mode() === 'onSave')) {
-      scheduleBuild(build, Number(settings.debounceMs), `edited ${path.basename(session.file)}`)
+    if (typing() ? edited : stale) {
+      scheduleBuild(build, DEBOUNCE_MS, `edited ${path.basename(session.file)}`)
     }
     return { ok: true }
   })

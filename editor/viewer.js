@@ -1,5 +1,5 @@
-// A scrolling PDF viewer on pdf.js: lazy page rendering, zoom, internal links, and a reading
-// position that survives replacing the document with a rebuilt one.
+// A scrolling PDF viewer on pdf.js: lazy page rendering, zoom, internal links, find, and a
+// reading position that survives replacing the document with a rebuilt one.
 import * as pdfjs from './vendor/pdfjs/pdf.min.mjs'
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href
@@ -13,7 +13,7 @@ const FIT_MARGIN = 25
  *   onFind?: (result: { query: string, count: number, index: number, capped: boolean }) => void }} els
  */
 export function createViewer(els) {
-  const view = { pdf: null, pages: [], zoom: 'fit', observer: null, generation: 0, place: null }
+  const view = { pdf: null, pages: [], zoom: 'fit', observer: null, generation: 0 }
   // Find in PDF: the query, every hit as boxes in PDF points from the page's top-left, the
   // current one, and each page's searchable text (built once per document).
   const find = { query: '', hits: [], index: -1, texts: null, generation: 0 }
@@ -162,7 +162,8 @@ export function createViewer(els) {
       els.zoomLabel.title = `Fit to width (now ${Math.round(currentScale() * 100)}%)`
     }
     if (els.pageInput && view.pages.length) {
-      els.pageInput.parentElement.hidden = false
+      // A single page needs no page box.
+      els.pageInput.parentElement.hidden = view.pages.length < 2
       els.pageCount.textContent = `/ ${view.pages.length}`
       els.pageInput.style.width = `${String(view.pages.length).length + 1.2}ch`
       // Leave what the reader is typing alone.
@@ -204,7 +205,7 @@ export function createViewer(els) {
   /** Replaces the document, keeping the reader's place. Resolves once it is on screen. */
   async function show(bytes) {
     const generation = ++view.generation
-    const anchor = view.pages.length ? readAnchor() : (view.place ?? { index: 0, fraction: 0, left: 0 })
+    const anchor = view.pages.length ? readAnchor() : { index: 0, fraction: 0, left: 0 }
     const doc = await pdfjs.getDocument({
       // Typst embeds all fonts used by the document, so no external font/cmap binaries are needed.
       data: bytes,
@@ -246,7 +247,6 @@ export function createViewer(els) {
     view.pdf = doc
     view.pages = pages
     restoreAnchor(anchor)
-    view.place = null
     observePages(generation)
     updateLabels()
     if (previous) void previous.destroy()
@@ -403,32 +403,44 @@ export function createViewer(els) {
     updateLabels()
   }
 
-  /** Jumps to a heading in the PDF's embedded outline (bookmarks), matching by title or index. */
-  async function goToHeading(title, occurrence = 0) {
+  const norm = (value) => String(value ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
+
+  /** The PDF's embedded outline (bookmarks), flattened in document order, with each entry's page. */
+  async function outlineEntries() {
     const doc = view.pdf
-    if (!doc) return false
-    let outline
-    try {
-      outline = await doc.getOutline()
-    } catch {
-      return false
-    }
-    if (!Array.isArray(outline) || outline.length === 0) return false
-    const flat = []
-    const flatten = (nodes) => {
-      for (const node of nodes) {
+    if (!doc) return []
+    if (view.outline?.doc === doc) return view.outline.entries
+    const entries = []
+    const walk = async (nodes) => {
+      for (const node of nodes ?? []) {
         if (!node) continue
-        flat.push(node)
-        if (Array.isArray(node.items) && node.items.length) flatten(node.items)
+        if (node.dest) {
+          const explicit = typeof node.dest === 'string' ? await doc.getDestination(node.dest).catch(() => null) : node.dest
+          const ref = Array.isArray(explicit) ? explicit[0] : null
+          const page = typeof ref === 'number' ? ref : ref ? await doc.getPageIndex(ref).catch(() => null) : null
+          entries.push({ title: norm(node.title), dest: node.dest, page })
+        }
+        await walk(node.items)
       }
     }
-    flatten(outline)
-    const norm = (value) => String(value ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
+    await walk(await doc.getOutline().catch(() => null))
+    view.outline = { doc, entries }
+    return entries
+  }
+
+  /** The outline entry for the `occurrence`-th heading titled `title`. */
+  async function findHeading(title, occurrence = 0) {
+    const entries = await outlineEntries()
     const target = norm(title)
-    const matches = flat.filter((item) => norm(item.title) === target && item.dest)
-    const chosen = matches[occurrence] ?? matches[0] ?? flat.find((item) => norm(item.title).includes(target) && item.dest)
-    if (!chosen?.dest) return false
-    await goToDestination(chosen.dest)
+    const matches = entries.filter((entry) => entry.title === target || entry.title.endsWith(` ${target}`))
+    return matches[occurrence] ?? matches[0] ?? entries.find((entry) => entry.title.includes(target)) ?? null
+  }
+
+  /** Jumps to a heading in the PDF's outline, matching by title (and which occurrence of it). */
+  async function goToHeading(title, occurrence = 0) {
+    const entry = await findHeading(title, occurrence)
+    if (!entry) return false
+    await goToDestination(entry.dest)
     updateLabels()
     return true
   }
@@ -501,28 +513,17 @@ export function createViewer(els) {
   return {
     show,
     goToHeading,
+    /** The 0-based page of a heading, or null when the PDF's outline does not have it. */
+    headingPage: async (title, occurrence) => (await findHeading(title, occurrence))?.page ?? null,
+    get currentPage() {
+      return view.pages.length ? readAnchor().index : 0
+    },
     find: (query) => runFind(query),
     findNext: () => stepFind(1),
     findPrevious: () => stepFind(-1),
     clearFind: () => runFind(''),
     get findQuery() {
       return find.query
-    },
-    /** Where the reader is (page, position on it, zoom), to restore when the view reopens. */
-    getPlace: () => (view.pages.length ? { ...readAnchor(), zoom: view.zoom } : null),
-    /** Opens the next document at `place` instead of the top. */
-    setPlace(place) {
-      if (!place || !Number.isInteger(place.index)) return
-      if (place.zoom === 'fit' || (typeof place.zoom === 'number' && place.zoom > 0)) {
-        view.zoom = place.zoom
-        els.scroller.classList.toggle('fit', place.zoom === 'fit')
-      }
-      const anchor = { index: place.index, fraction: Number(place.fraction) || 0, left: Number(place.left) || 0 }
-      if (view.pages.length) {
-        rescale()
-        restoreAnchor(anchor)
-        updateLabels()
-      } else view.place = anchor
     },
     setZoom,
     stepZoom,

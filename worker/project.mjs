@@ -1,6 +1,6 @@
 // Scans a Typst project in document order (the main `.typ` file and its `#include` files,
 // honoring unsaved editor overlays) to extract the heading outline, `<label>` definitions,
-// bibliography citations, project files, and body word count.
+// bibliography citations, and project files.
 import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 
@@ -127,7 +127,6 @@ export async function scanProject(build) {
   const labels = []
   const bibFiles = new Set()
   const visited = new Set()
-  const texts = []
 
   async function walk(file, depth) {
     const abs = path.resolve(file)
@@ -135,7 +134,6 @@ export async function scanProject(build) {
     visited.add(abs)
     const raw = await read(abs)
     if (raw === null) return
-    texts.push(raw)
     const text = stripCommentsAndRaw(raw)
 
     // Interleave headings and `#include` in document order so the outline follows the PDF.
@@ -215,8 +213,7 @@ export async function scanProject(build) {
     citations,
     citationSources: bibFound.length,
     files,
-    sources: [...visited],
-    words: countWords(texts)
+    sources: [...visited]
   }
 }
 
@@ -285,6 +282,8 @@ async function readBib(file, read) {
     }
     entries.push({
       key: match[2],
+      file,
+      line: lineAt(text, match.index),
       type,
       title: field('title'),
       author: field('author'),
@@ -325,26 +324,4 @@ export function labelContext(text, index) {
   }
 
   return plainTitle(currentLine.replace(/<[A-Za-z_][A-Za-z0-9_.:-]*>/g, '')).slice(0, 120)
-}
-
-/** Counts words in Typst body text (skipping comments, raw blocks, math, and `#set`/`#show`/`#import` lines). */
-export function countWords(texts) {
-  let words = 0
-  for (const raw of texts) {
-    let body = stripCommentsAndRaw(raw)
-    body = body
-      .replace(/\$[\s\S]*?\$/g, ' ')
-      .replace(/^[ \t]*#(?:set|show|import|include|let)\b.*$/gm, ' ')
-      .replace(/<[A-Za-z_][A-Za-z0-9_.:-]*>/g, ' ')
-      .replace(/@[A-Za-z_][A-Za-z0-9_.:-]*/g, ' ')
-      .replace(/#[A-Za-z_][\w.-]*/g, ' ')
-      .replace(/^[ \t]*=+[ \t]+/gm, ' ')
-      .replace(/[*_`~[\]{}()\\]/g, ' ')
-    // Count Latin/alphanumeric words plus individual CJK ideographs/kana so Japanese docs get a meaningful count.
-    const cjk = body.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []
-    const nonCjk = body.replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu, ' ')
-    const latin = nonCjk.match(/[\p{L}\p{N}][\p{L}\p{N}'’-]*/gu) ?? []
-    words += latin.length + cjk.length
-  }
-  return words
 }

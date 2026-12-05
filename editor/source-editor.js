@@ -4,14 +4,16 @@ import {
   basicSetup,
   Compartment,
   Decoration,
-  defaultHighlightStyle,
   EditorState,
   EditorView,
   HighlightStyle,
   indentUnit,
   indentWithTab,
   keymap,
-  oneDarkHighlightStyle,
+  GutterMarker,
+  lineNumberMarkers,
+  RangeSet,
+  setDiagnostics,
   StateEffect,
   StateField,
   StreamLanguage,
@@ -25,84 +27,43 @@ import { typstTools } from './typst-tools.js'
 // Orca sets the `dark` class on <html> before it fires `theme`.
 const isDark = () => document.documentElement.classList.contains('dark')
 
-function chrome(dark) {
-  return EditorView.theme(
+// Colors live in style.css (tokens); the theme only tells CodeMirror whether the page is dark.
+const chrome = (dark) =>
+  EditorView.theme(
     {
-      '&': { backgroundColor: 'var(--bg)', color: 'var(--fg)' },
-      '.cm-content': { caretColor: 'var(--fg)' },
-      '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--fg)' },
-      '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': {
-        backgroundColor: dark ? 'rgba(120, 160, 255, 0.28)' : 'rgba(9, 105, 218, 0.18)'
-      },
-      '.cm-panels': { backgroundColor: 'var(--card)', color: 'var(--fg)' },
-      '.cm-searchMatch': { backgroundColor: 'rgba(255, 200, 0, 0.25)' },
-      '.cm-tooltip': { backgroundColor: 'var(--card)', border: '1px solid var(--border)' }
+      '&': { backgroundColor: 'var(--tp-bg)', color: 'var(--tp-fg)' },
+      '.cm-content': { caretColor: 'var(--tp-fg)' },
+      '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': { backgroundColor: 'var(--tp-selection)' },
+      '.cm-panels': { backgroundColor: 'var(--tp-surface-card)', color: 'var(--tp-fg)' },
+      '.cm-searchMatch': { backgroundColor: 'var(--tp-find-hit)' }
     },
     { dark }
   )
+
+// Typst syntax colors come from CSS variables (style.css), so they follow the theme by themselves.
+const syntax = (name) => `var(--syntax-${name})`
+const typstStyle = HighlightStyle.define([
+  { tag: tags.heading, color: syntax('heading'), fontWeight: '600' },
+  { tag: tags.tagName, color: syntax('tag') },
+  { tag: tags.keyword, color: syntax('keyword') },
+  { tag: [tags.atom, tags.escape], color: syntax('atom') },
+  { tag: [tags.string, tags.monospace], color: syntax('string') },
+  { tag: tags.number, color: syntax('number') },
+  { tag: tags.labelName, color: syntax('label') },
+  { tag: tags.link, color: syntax('link'), textDecoration: 'underline', textUnderlineOffset: '2px' },
+  { tag: tags.strong, fontWeight: '600' },
+  { tag: tags.emphasis, fontStyle: 'italic' },
+  { tag: tags.bracket, color: syntax('bracket') },
+  { tag: tags.comment, color: syntax('comment'), fontStyle: 'italic' }
+])
+
+/** The source position of a 1-based line and column, and the end of the word that starts there. */
+function rangeAt(doc, line, column) {
+  const target = doc.line(Math.min(Math.max(1, line), doc.lines))
+  const from = target.from + Math.min(Math.max(0, (Number(column) || 1) - 1), target.length)
+  const word = /^[#@]?[\p{L}\p{N}_.:-]+/u.exec(doc.sliceString(from, target.to))
+  return { from, to: Math.min(target.to, from + (word ? word[0].length : 1)) }
 }
-
-// Typst syntax palette for dark and light Orca themes.
-const typstStyle = (dark) =>
-  HighlightStyle.define(
-    dark
-      ? [
-          { tag: tags.heading, color: '#e5c07b', fontWeight: '600' },
-          { tag: tags.tagName, color: '#61afef' },
-          { tag: tags.keyword, color: '#c678dd' },
-          { tag: tags.atom, color: '#56b6c2' },
-          { tag: tags.string, color: '#98c379' },
-          { tag: tags.number, color: '#d19a66' },
-          { tag: tags.labelName, color: '#e06c75' },
-          { tag: tags.link, color: '#61afef' },
-          { tag: tags.monospace, color: '#98c379' },
-          { tag: tags.strong, fontWeight: '600' },
-          { tag: tags.emphasis, fontStyle: 'italic' },
-          { tag: tags.bracket, color: '#abb2bf' },
-          { tag: tags.comment, color: '#7f848e', fontStyle: 'italic' },
-          { tag: tags.escape, color: '#56b6c2' }
-        ]
-      : [
-          { tag: tags.heading, color: '#0550ae', fontWeight: '600' },
-          { tag: tags.tagName, color: '#0b4fa8' },
-          { tag: tags.keyword, color: '#8a1fa8' },
-          { tag: tags.atom, color: '#0b7a55' },
-          { tag: tags.string, color: '#116329' },
-          { tag: tags.number, color: '#a35200' },
-          { tag: tags.labelName, color: '#953800' },
-          { tag: tags.link, color: '#0969da' },
-          { tag: tags.monospace, color: '#116329' },
-          { tag: tags.strong, fontWeight: '600' },
-          { tag: tags.emphasis, fontStyle: 'italic' },
-          { tag: tags.bracket, color: '#57606a' },
-          { tag: tags.comment, color: '#6a737d', fontStyle: 'italic' },
-          { tag: tags.escape, color: '#0b7a55' }
-        ]
-  )
-
-const highlight = (dark) => [
-  syntaxHighlighting(typstStyle(dark)),
-  syntaxHighlighting(dark ? oneDarkHighlightStyle : defaultHighlightStyle)
-]
-
-// Lines with compile errors, shaded until the next build.
-const setErrorLines = StateEffect.define()
-const errorLines = StateField.define({
-  create: () => Decoration.none,
-  update(value, transaction) {
-    value = value.map(transaction.changes)
-    for (const effect of transaction.effects) {
-      if (effect.is(setErrorLines)) {
-        const lines = [...new Set(effect.value)].filter((line) => line >= 1 && line <= transaction.state.doc.lines).sort((a, b) => a - b)
-        value = Decoration.set(
-          lines.map((line) => Decoration.line({ class: 'cm-error-line' }).range(transaction.state.doc.line(line).from))
-        )
-      }
-    }
-    return value
-  },
-  provide: (field) => EditorView.decorations.from(field)
-})
 
 // One line highlighted briefly after jumping from an issue or outline entry.
 const setFlash = StateEffect.define()
@@ -120,6 +81,25 @@ const flashField = StateField.define({
   provide: (field) => EditorView.decorations.from(field)
 })
 
+// Line numbers of lines with a compile error or warning take that color (style.css).
+class SeverityMarker extends GutterMarker {
+  constructor(severity) {
+    super()
+    this.elementClass = `cm-line-number-${severity}`
+  }
+}
+const markers = { error: new SeverityMarker('error'), warning: new SeverityMarker('warning') }
+const setLineMarks = StateEffect.define()
+const lineMarkField = StateField.define({
+  create: () => RangeSet.empty,
+  update(value, transaction) {
+    value = value.map(transaction.changes)
+    for (const effect of transaction.effects) if (effect.is(setLineMarks)) value = effect.value
+    return value
+  },
+  provide: (field) => lineNumberMarkers.from(field)
+})
+
 /**
  * @param {HTMLElement} parent
  * @param {{ text: string, readOnly: boolean, onChange: (text: string) => void, getProject: () => any }} options
@@ -127,7 +107,6 @@ const flashField = StateField.define({
 export function createSourceEditor(parent, { text, readOnly, onChange, getProject }) {
   const themeSlot = new Compartment()
   let applyingOutside = false
-  const tools = typstTools(getProject)
 
   const view = new EditorView({
     parent,
@@ -141,9 +120,10 @@ export function createSourceEditor(parent, { text, readOnly, onChange, getProjec
         EditorView.lineWrapping,
         EditorState.languageData.of(() => [{ autocomplete: typstCompletions(getProject) }]),
         flashField,
-        tools.extensions,
-        errorLines,
-        themeSlot.of([chrome(isDark()), highlight(isDark())]),
+        typstTools(getProject),
+        lineMarkField,
+        syntaxHighlighting(typstStyle),
+        themeSlot.of(chrome(isDark())),
         EditorState.readOnly.of(readOnly),
         EditorView.editable.of(!readOnly),
         EditorView.updateListener.of((update) => {
@@ -154,7 +134,7 @@ export function createSourceEditor(parent, { text, readOnly, onChange, getProjec
   })
 
   orca.on('theme', () => {
-    view.dispatch({ effects: themeSlot.reconfigure([chrome(isDark()), highlight(isDark())]) })
+    view.dispatch({ effects: themeSlot.reconfigure(chrome(isDark())) })
   })
 
   return {
@@ -206,11 +186,22 @@ export function createSourceEditor(parent, { text, readOnly, onChange, getProjec
       view.focus()
       setTimeout(() => view.dispatch({ effects: setFlash.of(null) }), 1400)
     },
-    projectChanged() {
-      view.dispatch({ effects: tools.projectChanged() })
-    },
-    markErrors(lines) {
-      view.dispatch({ effects: setErrorLines.of(lines) })
+    /** Shows compile diagnostics ({ line, column, severity, message, hints }) of this file inline. */
+    showDiagnostics(issues) {
+      const diagnostics = issues.map((issue) => ({
+        ...rangeAt(view.state.doc, issue.line, issue.column),
+        severity: issue.severity === 'warning' ? 'warning' : 'error',
+        message: [issue.message, ...(issue.hints ?? []).map((hint) => `Hint: ${hint}`)].join('\n')
+      }))
+      // One marker per line; an error outranks a warning on the same line.
+      const lines = new Map()
+      for (const diagnostic of diagnostics) {
+        const from = view.state.doc.lineAt(diagnostic.from).from
+        if (lines.get(from) !== 'error') lines.set(from, diagnostic.severity)
+      }
+      const marks = RangeSet.of([...lines].map(([from, severity]) => markers[severity].range(from)), true)
+      const spec = setDiagnostics(view.state, diagnostics)
+      view.dispatch({ ...spec, effects: [spec.effects, setLineMarks.of(marks)].flat() })
     }
   }
 }

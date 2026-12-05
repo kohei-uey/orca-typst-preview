@@ -1,0 +1,106 @@
+/* Orca Typst Preview — Design Tokens
+ * Consumes Orca host theme variables (--orca-*) with light/dark fallbacks.
+ * Single radius scale, 4px spacing grid, 3 chrome/code type sizes, reduced-motion safe.
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* ---- Colors (Orca host variables + fallbacks) */
+  --tp-bg: var(--orca-background, #ffffff);
+  --tp-fg: var(--orca-foreground, #1f2328);
+  --tp-muted: var(--orca-muted-foreground, #6e7781);
+  --tp-surface-raised: var(--orca-popover, var(--orca-card, #f6f8fa));
+  --tp-surface-card: var(--orca-card, #f6f8fa);
+  --tp-border: var(--orca-border, #d0d7de);
+  --tp-border-subtle: color-mix(in srgb, var(--tp-border) 60%, transparent);
+
+  --tp-primary: var(--orca-primary, #0969da);
+  --tp-on-primary: var(--orca-primary-foreground, #ffffff);
+  --tp-ring: var(--orca-ring, var(--tp-primary));
+
+  --tp-error: var(--orca-destructive, #cf222e);
+  --tp-warning: #b26b00;
+  --tp-success: #1a7f37;
+
+  /* ---- Derived surfaces & highlights */
+  --tp-hover: color-mix(in srgb, var(--tp-fg) 7%, transparent);
+  --tp-active: color-mix(in srgb, var(--tp-fg) 12%, transparent);
+  --tp-canvas: color-mix(in srgb, var(--tp-bg) 92%, var(--tp-fg) 8%);
+  --tp-page: #ffffff;
+
+  --tp-find-hit: color-mix(in srgb, var(--tp-warning) 28%, transparent);
+  --tp-find-hit-current: color-mix(in srgb, var(--tp-warning) 55%, transparent);
+  --tp-selection: color-mix(in srgb, var(--tp-primary) 22%, transparent);
+  --tp-link-hover: color-mix(in srgb, var(--tp-primary) 12%, transparent);
+  --tp-line-flash: color-mix(in srgb, var(--tp-primary) 20%, transparent);
+
+  /* ---- Elevation */
+  --tp-shadow-page: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --tp-shadow-menu: 0 6px 20px rgba(0, 0, 0, 0.24);
+
+  /* ---- Typography (3 sizes: 12px body, 13px title, 13px code) */
+  --tp-font-sans: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --tp-font-mono: ui-monospace, 'JetBrains Mono', 'Cascadia Code', SFMono-Regular, Menlo, Consolas, monospace;
+
+  --tp-text-body: 12px;
+  --tp-leading-body: 1.45;
+  --tp-text-title: 13px;
+  --tp-leading-title: 1.4;
+  --tp-text-code: 13px;
+  --tp-leading-code: 1.55;
+
+  /* ---- Radius (single unified scale anchored to --orca-radius) */
+  --tp-radius-md: var(--orca-radius, 6px);
+  --tp-radius-sm: max(2px, calc(var(--tp-radius-md) - 2px));
+  --tp-radius-full: 9999px;
+
+  /* ---- Spacing (4px base grid) */
+  --tp-space-1: 4px;
+  --tp-space-2: 8px;
+  --tp-space-3: 12px;
+  --tp-space-4: 16px;
+  --tp-space-6: 24px;
+
+  --tp-toolbar-height: 32px;
+  --tp-control-height: 24px;
+  --tp-progress-height: 2px;
+
+  /* ---- Motion */
+  --tp-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --tp-duration-fast: 120ms;
+  --tp-duration-enter: 160ms;
+  --tp-duration-progress-delay: 300ms;
+  --tp-duration-flash: 600ms;
+}
+
+html.dark,
+[data-theme='dark'] {
+  --tp-bg: var(--orca-background, #1e1e1e);
+  --tp-fg: var(--orca-foreground, #cccccc);
+  --tp-muted: var(--orca-muted-foreground, #8b949e);
+  --tp-surface-raised: var(--orca-popover, var(--orca-card, #252526));
+  --tp-surface-card: var(--orca-card, #252526);
+  --tp-border: var(--orca-border, #333333);
+  --tp-border-subtle: color-mix(in srgb, var(--tp-border) 60%, transparent);
+  --tp-primary: var(--orca-primary, #4daafc);
+  --tp-on-primary: var(--orca-primary-foreground, #0b1929);
+  --tp-error: var(--orca-destructive, #f85149);
+  --tp-warning: #d29922;
+  --tp-success: #3fb950;
+  --tp-hover: color-mix(in srgb, var(--tp-fg) 7%, transparent);
+  --tp-active: color-mix(in srgb, var(--tp-fg) 12%, transparent);
+  --tp-canvas: color-mix(in srgb, var(--tp-bg) 92%, var(--tp-fg) 8%);
+  --tp-find-hit: color-mix(in srgb, var(--tp-warning) 28%, transparent);
+  --tp-find-hit-current: color-mix(in srgb, var(--tp-warning) 55%, transparent);
+  --tp-selection: color-mix(in srgb, var(--tp-primary) 22%, transparent);
+  --tp-link-hover: color-mix(in srgb, var(--tp-primary) 12%, transparent);
+  --tp-line-flash: color-mix(in srgb, var(--tp-primary) 20%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --tp-duration-fast: 0ms;
+    --tp-duration-enter: 0ms;
+  }
+}
