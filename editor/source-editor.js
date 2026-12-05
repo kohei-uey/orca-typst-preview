@@ -106,6 +106,9 @@ export function createSourceEditor(parent, { text, readOnly, onChange, getProjec
       ]
     })
   })
+  // CodeMirror measures wrapped line heights in requestAnimationFrame, which never fires
+  // while Orca's window is hidden; until then the gutter follows estimated heights.
+  view.measure()
   orca.on('theme', () => view.dispatch({ effects: themeSlot.reconfigure(chrome(isDark())) }))
 
   function jump(line, column = 1, flash = false) {
