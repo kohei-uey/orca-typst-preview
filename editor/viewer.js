@@ -1,45 +1,45 @@
-// A scrolling PDF viewer on pdf.js: lazy page rendering, zoom, internal links, find, and a
-// reading position that survives replacing the document with a rebuilt one.
+// Scrolling PDF viewer on pdf.js: lazy page rendering, zoom, links, find, and reading anchor.
 import * as pdfjs from './vendor/pdfjs/pdf.min.mjs'
 
-pdfjs.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href
+pdfjs.GlobalWorkerOptions.workerSrc = new URL(
+  './vendor/pdfjs/pdf.worker.min.mjs',
+  import.meta.url
+).href
 const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4]
 const PAGE_GAP = 10
-// The .pages side padding (12px each), plus 1px so a fractional scroller width never rounds into overflow.
+// .pages side padding (12px each) + 1px so fractional scroller widths never overflow.
 const FIT_MARGIN = 25
+const MAX_HITS = 5000
+const norm = (v) => String(v ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
 
-/**
- * @param {{ scroller: HTMLElement, pageInput?: HTMLInputElement, pageCount?: HTMLElement, zoomLabel?: HTMLElement, onChange?: () => void,
- *   onFind?: (result: { query: string, count: number, index: number, capped: boolean }) => void }} els
- */
 export function createViewer(els) {
-  const view = { pdf: null, pages: [], zoom: 'fit', observer: null, generation: 0 }
-  // Find in PDF: the query, every hit as boxes in PDF points from the page's top-left, the
-  // current one, and each page's searchable text (built once per document).
+  const view = { pdf: null, pages: [], zoom: 'fit', observer: null, generation: 0, outline: null }
   const find = { query: '', hits: [], index: -1, texts: null, generation: 0 }
 
   function readAnchor() {
     const top = els.scroller.scrollTop
     for (let i = 0; i < view.pages.length; i += 1) {
-      const page = view.pages[i]
-      const start = page.el.offsetTop - PAGE_GAP / 2
-      const end = page.el.offsetTop + page.el.offsetHeight + PAGE_GAP / 2
-      if (top < end) return { index: i, fraction: Math.max(0, (top - start) / (end - start)), left: els.scroller.scrollLeft }
+      const p = view.pages[i]
+      const start = p.el.offsetTop - PAGE_GAP / 2
+      const end = start + p.el.offsetHeight + PAGE_GAP
+      if (top < end) {
+        return { index: i, fraction: Math.max(0, (top - start) / (end - start)), left: els.scroller.scrollLeft }
+      }
     }
     return { index: 0, fraction: 0, left: 0 }
   }
 
   function restoreAnchor(anchor) {
-    const page = view.pages[Math.min(anchor.index, view.pages.length - 1)]
-    if (!page) return
-    els.scroller.scrollTop = page.el.offsetTop - PAGE_GAP / 2 + anchor.fraction * (page.el.offsetHeight + PAGE_GAP)
+    const p = view.pages[Math.min(anchor.index, view.pages.length - 1)]
+    if (!p) return
+    els.scroller.scrollTop =
+      p.el.offsetTop - PAGE_GAP / 2 + anchor.fraction * (p.el.offsetHeight + PAGE_GAP)
     els.scroller.scrollLeft = anchor.left
   }
 
-  function scaleFor(viewport1) {
-    if (view.zoom !== 'fit') return view.zoom
-    return Math.max(120, els.scroller.clientWidth - FIT_MARGIN) / viewport1.width
-  }
+  const scaleFor = (vp1) =>
+    view.zoom !== 'fit' ? view.zoom : Math.max(120, els.scroller.clientWidth - FIT_MARGIN) / vp1.width
+  const currentScale = () => view.pages[0]?.scale ?? 1
 
   async function renderPage(page, generation) {
     if (page.rendered === page.scale || generation !== view.generation) return
@@ -57,8 +57,8 @@ export function createViewer(els) {
     page.task = task
     try {
       await task.promise
-    } catch (error) {
-      if (error?.name !== 'RenderingCancelledException') console.warn(`page render failed: ${error.message}`)
+    } catch (e) {
+      if (e?.name !== 'RenderingCancelledException') console.warn(`page render failed: ${e.message}`)
       return
     }
     page.task = null
@@ -67,55 +67,46 @@ export function createViewer(els) {
     page.canvas = canvas
     page.el.prepend(canvas)
     void addTextLayer(page, viewport, generation)
-    void addLinks(page)
+    void addLinks(page, viewport)
   }
 
-  /** Invisible text over the canvas, so text can be selected with the mouse and copied. */
   async function addTextLayer(page, viewport, generation) {
-    const layer = document.createElement('div')
-    layer.className = 'textLayer'
-    const textLayer = new pdfjs.TextLayer({ textContentSource: page.pdfPage.streamTextContent(), container: layer, viewport })
+    const layer = Object.assign(document.createElement('div'), { className: 'textLayer' })
     try {
-      await textLayer.render()
+      const source = page.pdfPage.streamTextContent()
+      await new pdfjs.TextLayer({ textContentSource: source, container: layer, viewport }).render()
     } catch {
       return
     }
     if (generation !== view.generation || page.rendered !== viewport.scale) return
-    // pdf.js's viewer adds this: it keeps a drag that leaves the text from selecting the whole page.
-    const end = document.createElement('div')
-    end.className = 'endOfContent'
-    layer.append(end)
+    // Keeps a drag that leaves the text from selecting the whole page.
+    layer.append(Object.assign(document.createElement('div'), { className: 'endOfContent' }))
     page.textLayer?.remove()
     page.textLayer = layer
     page.canvas.after(layer)
   }
 
-  async function addLinks(page) {
-    page.el.querySelectorAll('a.link').forEach((link) => link.remove())
-    let annotations = []
-    try {
-      annotations = await page.pdfPage.getAnnotations({ intent: 'display' })
-    } catch {
-      return
-    }
-    const viewport = page.pdfPage.getViewport({ scale: page.scale })
-    for (const annotation of annotations) {
-      if (annotation.subtype !== 'Link' || (!annotation.dest && !annotation.url)) continue
-      const [x1, y1, x2, y2] = viewport.convertToViewportRectangle(annotation.rect)
-      const link = document.createElement('a')
-      link.className = 'link'
+  async function addLinks(page, viewport) {
+    page.el.querySelectorAll('a.link').forEach((l) => l.remove())
+    const annotations = await page.pdfPage.getAnnotations({ intent: 'display' }).catch(() => [])
+    for (const a of annotations) {
+      if (a.subtype !== 'Link' || (!a.dest && !a.url)) continue
+      const [x1, y1, x2, y2] = viewport.convertToViewportRectangle(a.rect)
+      const link = Object.assign(document.createElement('a'), {
+        className: 'link',
+        href: '#',
+        title: a.url ?? 'Go to'
+      })
       Object.assign(link.style, {
         left: `${Math.min(x1, x2)}px`,
         top: `${Math.min(y1, y2)}px`,
         width: `${Math.abs(x2 - x1)}px`,
         height: `${Math.abs(y2 - y1)}px`
       })
-      link.href = '#'
-      link.title = annotation.url ?? 'Go to'
-      link.addEventListener('click', (event) => {
-        event.preventDefault()
-        if (annotation.url) void orca.shell?.openExternal(annotation.url)
-        else void goToDestination(annotation.dest)
+      link.addEventListener('click', (e) => {
+        e.preventDefault()
+        if (a.url) void orca.shell?.openExternal(a.url)
+        else void goToDestination(a.dest)
       })
       page.el.append(link)
     }
@@ -131,8 +122,8 @@ export function createViewer(els) {
     if (!page) return
     let offset = 0
     if (explicit[1]?.name === 'XYZ' && typeof explicit[3] === 'number') {
-      const viewport = page.pdfPage.getViewport({ scale: page.scale })
-      offset = Math.max(0, viewport.convertToViewportPoint(0, explicit[3])[1] - 20)
+      const vp = page.pdfPage.getViewport({ scale: page.scale })
+      offset = Math.max(0, vp.convertToViewportPoint(0, explicit[3])[1] - 20)
     }
     els.scroller.scrollTop = page.el.offsetTop + offset
   }
@@ -141,9 +132,9 @@ export function createViewer(els) {
     view.observer?.disconnect()
     view.observer = new IntersectionObserver(
       (entries) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue
-          const page = view.pages[Number(entry.target.dataset.index)]
+        for (const e of entries) {
+          if (!e.isIntersecting) continue
+          const page = view.pages[Number(e.target.dataset.index)]
           if (page) void renderPage(page, generation)
         }
       },
@@ -152,21 +143,16 @@ export function createViewer(els) {
     for (const page of view.pages) view.observer.observe(page.el)
   }
 
-  function currentScale() {
-    return view.pages[0]?.scale ?? 1
-  }
-
   function updateLabels() {
     if (els.zoomLabel) {
-      els.zoomLabel.textContent = view.zoom === 'fit' ? 'Fit' : `${Math.round(currentScale() * 100)}%`
-      els.zoomLabel.title = `Fit to width (now ${Math.round(currentScale() * 100)}%)`
+      const pct = `${Math.round(currentScale() * 100)}%`
+      els.zoomLabel.textContent = view.zoom === 'fit' ? 'Fit' : pct
+      els.zoomLabel.title = `Fit to width (now ${pct})`
     }
     if (els.pageInput && view.pages.length) {
-      // A single page needs no page box.
       els.pageInput.parentElement.hidden = view.pages.length < 2
       els.pageCount.textContent = `/ ${view.pages.length}`
       els.pageInput.style.width = `${String(view.pages.length).length + 1.2}ch`
-      // Leave what the reader is typing alone.
       if (document.activeElement !== els.pageInput) els.pageInput.value = String(readAnchor().index + 1)
     }
   }
@@ -176,10 +162,9 @@ export function createViewer(els) {
     const anchor = readAnchor()
     const scale = scaleFor(view.pages[0].pdfPage.getViewport({ scale: 1 }))
     for (const page of view.pages) {
-      const viewport = page.pdfPage.getViewport({ scale })
+      const vp = page.pdfPage.getViewport({ scale })
       page.scale = scale
-      page.el.style.width = `${Math.floor(viewport.width)}px`
-      page.el.style.height = `${Math.floor(viewport.height)}px`
+      Object.assign(page.el.style, { width: `${Math.floor(vp.width)}px`, height: `${Math.floor(vp.height)}px` })
       page.el.style.setProperty('--scale-factor', String(scale))
     }
     restoreAnchor(anchor)
@@ -193,54 +178,39 @@ export function createViewer(els) {
     rescale()
   }
 
-  function stepZoom(direction) {
-    const scale = currentScale()
-    setZoom(
-      direction > 0
-        ? (ZOOM_STEPS.find((step) => step > scale + 0.01) ?? ZOOM_STEPS[ZOOM_STEPS.length - 1])
-        : ([...ZOOM_STEPS].reverse().find((step) => step < scale - 0.01) ?? ZOOM_STEPS[0])
-    )
+  function stepZoom(dir) {
+    const s = currentScale()
+    const next = dir > 0
+      ? (ZOOM_STEPS.find((x) => x > s + 0.01) ?? ZOOM_STEPS.at(-1))
+      : ([...ZOOM_STEPS].reverse().find((x) => x < s - 0.01) ?? ZOOM_STEPS[0])
+    setZoom(next)
   }
 
-  /** Replaces the document, keeping the reader's place. Resolves once it is on screen. */
   async function show(bytes) {
     const generation = ++view.generation
     const anchor = view.pages.length ? readAnchor() : { index: 0, fraction: 0, left: 0 }
-    const doc = await pdfjs.getDocument({
-      // Typst embeds all fonts used by the document, so no external font/cmap binaries are needed.
-      data: bytes,
-      isEvalSupported: false,
-      enableXfa: false
-    }).promise
+    // Typst embeds all fonts, so no external font/cmap binaries are needed.
+    const doc = await pdfjs.getDocument({ data: bytes, isEvalSupported: false, enableXfa: false }).promise
     const pdfPages = []
     for (let n = 1; n <= doc.numPages; n += 1) pdfPages.push(await doc.getPage(n))
-    if (generation !== view.generation) {
-      void doc.destroy()
-      return
-    }
+    if (generation !== view.generation) return void doc.destroy()
     const scale = scaleFor(pdfPages[0].getViewport({ scale: 1 }))
-    const container = document.createElement('div')
-    container.className = 'pages'
+    const container = Object.assign(document.createElement('div'), { className: 'pages' })
     const pages = pdfPages.map((pdfPage, i) => {
-      const viewport = pdfPage.getViewport({ scale })
-      const el = document.createElement('div')
-      el.className = 'page'
+      const vp = pdfPage.getViewport({ scale })
+      const el = Object.assign(document.createElement('div'), { className: 'page' })
       el.dataset.index = String(i)
-      el.style.width = `${Math.floor(viewport.width)}px`
-      el.style.height = `${Math.floor(viewport.height)}px`
+      Object.assign(el.style, { width: `${Math.floor(vp.width)}px`, height: `${Math.floor(vp.height)}px` })
       el.style.setProperty('--scale-factor', String(scale))
       container.append(el)
       return { el, pdfPage, canvas: null, textLayer: null, scale, rendered: 0, task: null }
     })
-    // Paint what the reader is looking at before swapping, so a rebuild does not flash.
+    // Paint visible pages before swapping so rebuilds do not flash.
     const first = Math.min(anchor.index, pages.length - 1)
-    await Promise.all(pages.slice(first, first + 2).map((page) => renderPage(page, generation)))
-    if (generation !== view.generation) {
-      void doc.destroy()
-      return
-    }
+    await Promise.all(pages.slice(first, first + 2).map((p) => renderPage(p, generation)))
+    if (generation !== view.generation) return void doc.destroy()
     view.observer?.disconnect()
-    for (const page of view.pages) page.task?.cancel()
+    for (const p of view.pages) p.task?.cancel()
     const previous = view.pdf
     els.scroller.querySelector('.pages')?.remove()
     els.scroller.append(container)
@@ -255,27 +225,19 @@ export function createViewer(els) {
     els.onChange?.()
   }
 
-  // ------------------------------------------------------------------ find in PDF
-
-  /** Each page's text with whitespace collapsed, and where each character came from. */
   async function pageTexts() {
     if (find.texts) return find.texts
     const texts = []
     for (const page of view.pages) {
-      let items = []
-      try {
-        items = (await page.pdfPage.getTextContent()).items
-      } catch {
-        // A page whose text cannot be read is not searchable.
-      }
+      const items = await page.pdfPage.getTextContent().then((r) => r.items).catch(() => [])
       let text = ''
-      const from = [] // per character: [item index, offset in item]
-      const add = (char, where) => {
-        if (/\s/.test(char)) {
-          if (text.endsWith(' ') || text === '') return
-          char = ' '
+      const from = []
+      const add = (ch, where) => {
+        if (/\s/.test(ch)) {
+          if (text.endsWith(' ') || !text) return
+          ch = ' '
         }
-        text += char
+        text += ch
         from.push(where)
       }
       items.forEach((item, i) => {
@@ -285,38 +247,75 @@ export function createViewer(els) {
       })
       texts.push({ text: text.toLowerCase(), from, items, viewport: page.pdfPage.getViewport({ scale: 1 }) })
     }
-    find.texts = texts
-    return texts
+    return (find.texts = texts)
   }
 
-  /** Boxes, in PDF points from the page's top-left, around characters [start, end) of a page's text. */
   function boxesFor(entry, start, end) {
-    const runs = new Map() // item index -> [first offset, last offset]
+    const runs = new Map()
     for (let c = start; c < end; c += 1) {
-      const where = entry.from[c]
-      if (!where) continue
-      const run = runs.get(where[0])
-      if (run) run[1] = where[1]
-      else runs.set(where[0], [where[1], where[1]])
+      const w = entry.from[c]
+      if (w) runs.set(w[0], runs.has(w[0]) ? [runs.get(w[0])[0], w[1]] : [w[1], w[1]])
     }
-    const boxes = []
-    for (const [i, [first, last]] of runs) {
+    return [...runs].map(([i, [first, last]]) => {
       const item = entry.items[i]
       const [, , c, d, e, f] = item.transform
       const size = Math.hypot(c, d) || item.height || 10
-      const perChar = item.str.length ? item.width / item.str.length : 0
-      const x = e + perChar * first
-      const [x1, y1, x2, y2] = entry.viewport.convertToViewportRectangle([x, f - size * 0.25, x + perChar * (last - first + 1), f + size * 0.85])
-      boxes.push({ x: Math.min(x1, x2), y: Math.min(y1, y2), w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) })
-    }
-    return boxes
+      const per = item.str.length ? item.width / item.str.length : 0
+      const x = e + per * first
+      const rect = [x, f - size * 0.25, x + per * (last - first + 1), f + size * 0.85]
+      const [x1, y1, x2, y2] = entry.viewport.convertToViewportRectangle(rect)
+      return { x: Math.min(x1, x2), y: Math.min(y1, y2), w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) }
+    })
   }
 
-  const MAX_HITS = 5000
+  const clearHitMarks = () => els.scroller.querySelectorAll('.find-hit').forEach((m) => m.remove())
+  const report = () => {
+    const res = {
+      query: find.query,
+      count: find.hits.length,
+      index: find.index,
+      capped: find.hits.length >= MAX_HITS
+    }
+    els.onFind?.(res)
+    return res
+  }
+
+  function drawHitMarks() {
+    clearHitMarks()
+    find.hits.forEach((hit, i) => {
+      const page = view.pages[hit.page]
+      if (!page) return
+      for (const box of hit.boxes) {
+        const mark = Object.assign(document.createElement('div'), {
+          className: i === find.index ? 'find-hit current' : 'find-hit'
+        })
+        Object.assign(mark.style, {
+          left: `calc(var(--scale-factor) * ${box.x.toFixed(2)}px)`,
+          top: `calc(var(--scale-factor) * ${box.y.toFixed(2)}px)`,
+          width: `calc(var(--scale-factor) * ${box.w.toFixed(2)}px)`,
+          height: `calc(var(--scale-factor) * ${box.h.toFixed(2)}px)`
+        })
+        page.el.append(mark)
+      }
+    })
+  }
+
+  function scrollToHit() {
+    const hit = find.hits[find.index]
+    const page = hit && view.pages[hit.page]
+    if (!page || !hit.boxes.length) return
+    const top = Math.min(...hit.boxes.map((b) => b.y)) * page.scale
+    const left = Math.min(...hit.boxes.map((b) => b.x)) * page.scale
+    els.scroller.scrollTop = Math.max(0, page.el.offsetTop + top - els.scroller.clientHeight / 3)
+    if (left < els.scroller.scrollLeft || left > els.scroller.scrollLeft + els.scroller.clientWidth - 40) {
+      els.scroller.scrollLeft = Math.max(0, left - 40)
+    }
+    updateLabels()
+  }
 
   async function runFind(query, { keepPlace = false } = {}) {
     const generation = ++find.generation
-    const previous = keepPlace ? find.hits[find.index] : null
+    const prev = keepPlace ? find.hits[find.index] : null
     find.query = query
     find.hits = []
     find.index = -1
@@ -333,79 +332,30 @@ export function createViewer(els) {
       }
     })
     if (find.hits.length) {
-      // Start from the reader's place: the same hit after a rebuild, else the first one on screen.
-      const anchor = readAnchor()
-      const wanted = previous ? previous.page : anchor.index
-      const index = find.hits.findIndex((hit) => hit.page >= wanted)
-      find.index = index === -1 ? 0 : index
+      const wanted = prev ? prev.page : readAnchor().index
+      const idx = find.hits.findIndex((h) => h.page >= wanted)
+      find.index = idx === -1 ? 0 : idx
     }
     drawHitMarks()
     if (!keepPlace) scrollToHit()
     return report()
   }
 
-  function report() {
-    const result = { query: find.query, count: find.hits.length, index: find.index, capped: find.hits.length >= MAX_HITS }
-    els.onFind?.(result)
-    return result
-  }
-
-  function clearHitMarks() {
-    els.scroller.querySelectorAll('.find-hit').forEach((mark) => mark.remove())
-  }
-
-  function drawHitMarks() {
-    clearHitMarks()
-    find.hits.forEach((hit, i) => {
-      const page = view.pages[hit.page]
-      if (!page) return
-      for (const box of hit.boxes) {
-        const mark = document.createElement('div')
-        mark.className = i === find.index ? 'find-hit current' : 'find-hit'
-        // In PDF points times the page's --scale-factor, so zooming keeps them in place.
-        Object.assign(mark.style, {
-          left: `calc(var(--scale-factor) * ${box.x.toFixed(2)}px)`,
-          top: `calc(var(--scale-factor) * ${box.y.toFixed(2)}px)`,
-          width: `calc(var(--scale-factor) * ${box.w.toFixed(2)}px)`,
-          height: `calc(var(--scale-factor) * ${box.h.toFixed(2)}px)`
-        })
-        page.el.append(mark)
-      }
-    })
-  }
-
-  function scrollToHit() {
-    const hit = find.hits[find.index]
-    const page = hit && view.pages[hit.page]
-    if (!page || !hit.boxes.length) return
-    const top = Math.min(...hit.boxes.map((box) => box.y)) * page.scale
-    const left = Math.min(...hit.boxes.map((box) => box.x)) * page.scale
-    els.scroller.scrollTop = Math.max(0, page.el.offsetTop + top - els.scroller.clientHeight / 3)
-    if (left < els.scroller.scrollLeft || left > els.scroller.scrollLeft + els.scroller.clientWidth - 40) {
-      els.scroller.scrollLeft = Math.max(0, left - 40)
-    }
-    updateLabels()
-  }
-
-  function stepFind(direction) {
+  function stepFind(dir) {
     if (!find.hits.length) return report()
-    find.index = (find.index + direction + find.hits.length) % find.hits.length
+    find.index = (find.index + dir + find.hits.length) % find.hits.length
     drawHitMarks()
     scrollToHit()
     return report()
   }
 
-  /** Scrolls to the top of 1-based `pageNumber`, clamped to the document. */
-  function goToPage(pageNumber) {
+  function goToPage(n) {
     if (!view.pages.length) return
-    const page = view.pages[Math.min(Math.max(1, Math.round(pageNumber)), view.pages.length) - 1]
-    els.scroller.scrollTop = page.el.offsetTop - PAGE_GAP
+    const idx = Math.min(Math.max(1, Math.round(n)), view.pages.length) - 1
+    els.scroller.scrollTop = view.pages[idx].el.offsetTop - PAGE_GAP
     updateLabels()
   }
 
-  const norm = (value) => String(value ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
-
-  /** The PDF's embedded outline (bookmarks), flattened in document order, with each entry's page. */
   async function outlineEntries() {
     const doc = view.pdf
     if (!doc) return []
@@ -415,62 +365,47 @@ export function createViewer(els) {
       for (const node of nodes ?? []) {
         if (!node) continue
         if (node.dest) {
-          const explicit = typeof node.dest === 'string' ? await doc.getDestination(node.dest).catch(() => null) : node.dest
+          const explicit = typeof node.dest === 'string'
+            ? await doc.getDestination(node.dest).catch(() => null)
+            : node.dest
           const ref = Array.isArray(explicit) ? explicit[0] : null
-          const page = typeof ref === 'number' ? ref : ref ? await doc.getPageIndex(ref).catch(() => null) : null
+          const page = typeof ref === 'number'
+            ? ref
+            : ref ? await doc.getPageIndex(ref).catch(() => null) : null
           entries.push({ title: norm(node.title), dest: node.dest, page })
         }
         await walk(node.items)
       }
     }
     await walk(await doc.getOutline().catch(() => null))
-    view.outline = { doc, entries }
-    return entries
+    return (view.outline = { doc, entries }).entries
   }
 
-  /** The outline entry for the `occurrence`-th heading titled `title`. */
   async function findHeading(title, occurrence = 0) {
     const entries = await outlineEntries()
     const target = norm(title)
-    const matches = entries.filter((entry) => entry.title === target || entry.title.endsWith(` ${target}`))
-    return matches[occurrence] ?? matches[0] ?? entries.find((entry) => entry.title.includes(target)) ?? null
-  }
-
-  /** Jumps to a heading in the PDF's outline, matching by title (and which occurrence of it). */
-  async function goToHeading(title, occurrence = 0) {
-    const entry = await findHeading(title, occurrence)
-    if (!entry) return false
-    await goToDestination(entry.dest)
-    updateLabels()
-    return true
+    const matches = entries.filter((e) => e.title === target || e.title.endsWith(` ${target}`))
+    return matches[occurrence] ?? matches[0] ?? entries.find((e) => e.title.includes(target)) ?? null
   }
 
   if (els.pageInput) {
     const input = els.pageInput
-    // Digits only, whatever is typed or pasted.
-    input.addEventListener('beforeinput', (event) => {
-      if (event.data && /\D/.test(event.data)) event.preventDefault()
-    })
+    input.addEventListener('beforeinput', (e) => { if (e.data && /\D/.test(e.data)) e.preventDefault() })
     input.addEventListener('input', () => {
-      const digits = input.value.replace(/\D/g, '')
-      if (digits !== input.value) input.value = digits
+      const d = input.value.replace(/\D/g, '')
+      if (d !== input.value) input.value = d
     })
     const commit = () => {
-      const value = Number(input.value)
-      if (input.value && value >= 1) goToPage(value)
+      const v = Number(input.value)
+      if (input.value && v >= 1) goToPage(v)
       input.value = String(readAnchor().index + 1)
     }
-    input.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') {
-        event.preventDefault()
-        commit()
-        input.blur()
-      } else if (event.key === 'Escape') {
-        input.value = String(readAnchor().index + 1)
-        input.blur()
-      } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
-        event.preventDefault()
-        goToPage(readAnchor().index + 1 + (event.key === 'ArrowUp' ? -1 : 1))
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); commit(); input.blur() }
+      else if (e.key === 'Escape') { input.value = String(readAnchor().index + 1); input.blur() }
+      else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault()
+        goToPage(readAnchor().index + 1 + (e.key === 'ArrowUp' ? -1 : 1))
         input.value = String(readAnchor().index + 1)
       }
     })
@@ -480,55 +415,46 @@ export function createViewer(els) {
 
   els.scroller.addEventListener(
     'wheel',
-    (event) => {
-      if (!event.ctrlKey) return
-      event.preventDefault()
-      stepZoom(event.deltaY < 0 ? 1 : -1)
-    },
+    (e) => { if (e.ctrlKey) { e.preventDefault(); stepZoom(e.deltaY < 0 ? 1 : -1) } },
     { passive: false }
   )
   els.scroller.addEventListener('scroll', () => requestAnimationFrame(updateLabels), { passive: true })
   els.scroller.classList.add('fit')
-  // Fit follows the scroller's width only. Its height changes with the find bar and issues
-  // panel, and rescaling on those would be wasted work.
+
+  // Fit tracks scroller width only; height changes from find/problems should not trigger rescale.
   let resizeTimer = 0
   let width = els.scroller.clientWidth
   new ResizeObserver(() => {
     if (els.scroller.clientWidth === width) return
     width = els.scroller.clientWidth
-    if (view.zoom !== 'fit') return
-    clearTimeout(resizeTimer)
-    resizeTimer = setTimeout(rescale, 120)
+    if (view.zoom === 'fit') { clearTimeout(resizeTimer); resizeTimer = setTimeout(rescale, 120) }
   }).observe(els.scroller)
 
-  // A drag that starts on text selects text; pdf.js's viewer marks the layer while it does.
-  els.scroller.addEventListener('pointerdown', (event) => {
-    const layer = event.target.closest?.('.textLayer')
-    if (layer && event.button === 0) layer.classList.add('selecting')
+  els.scroller.addEventListener('pointerdown', (e) => {
+    if (e.button === 0) e.target.closest?.('.textLayer')?.classList.add('selecting')
   })
   document.addEventListener('pointerup', () => {
-    els.scroller.querySelectorAll('.textLayer.selecting').forEach((layer) => layer.classList.remove('selecting'))
+    els.scroller.querySelectorAll('.textLayer.selecting').forEach((l) => l.classList.remove('selecting'))
   })
 
   return {
     show,
-    goToHeading,
-    /** The 0-based page of a heading, or null when the PDF's outline does not have it. */
-    headingPage: async (title, occurrence) => (await findHeading(title, occurrence))?.page ?? null,
-    get currentPage() {
-      return view.pages.length ? readAnchor().index : 0
+    setZoom,
+    stepZoom,
+    goToHeading: async (title, occ = 0) => {
+      const e = await findHeading(title, occ)
+      if (!e) return false
+      await goToDestination(e.dest)
+      updateLabels()
+      return true
     },
-    find: (query) => runFind(query),
+    headingPage: async (title, occ) => (await findHeading(title, occ))?.page ?? null,
+    get currentPage() { return view.pages.length ? readAnchor().index : 0 },
+    find: (q) => runFind(q),
     findNext: () => stepFind(1),
     findPrevious: () => stepFind(-1),
     clearFind: () => runFind(''),
-    get findQuery() {
-      return find.query
-    },
-    setZoom,
-    stepZoom,
-    get hasDocument() {
-      return view.pdf !== null
-    }
+    get findQuery() { return find.query },
+    get hasDocument() { return view.pdf !== null }
   }
 }

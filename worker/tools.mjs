@@ -1,64 +1,54 @@
-// Finds the `typst` executable. Orca started from a desktop launcher may have a PATH without
-// user-installed tools, so the usual install folders (WinGet, Cargo, Scoop, Homebrew, ...) are
-// searched after PATH.
+// Finds the `typst` executable, checking user-configured path, PATH, and standard install dirs.
 import { access, constants, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-const isWindows = process.platform === 'win32'
+const isWin = process.platform === 'win32'
 const home = os.homedir()
-const EXE = isWindows ? 'typst.exe' : 'typst'
+const EXE = isWin ? 'typst.exe' : 'typst'
 
 function knownBinDirs() {
   const cargo = path.join(process.env.CARGO_HOME ?? path.join(home, '.cargo'), 'bin')
-  if (isWindows) {
+  if (isWin) {
     const local = process.env.LOCALAPPDATA ?? path.join(home, 'AppData', 'Local')
-    const programData = process.env.ProgramData ?? 'C:\\ProgramData'
+    const prog = process.env.ProgramData ?? 'C:\\ProgramData'
     return [
       path.join(local, 'Microsoft', 'WinGet', 'Links'),
       path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'WinGet', 'Links'),
       cargo,
       path.join(process.env.SCOOP ?? path.join(home, 'scoop'), 'shims'),
-      path.join(process.env.SCOOP_GLOBAL ?? path.join(programData, 'scoop'), 'shims'),
-      path.join(programData, 'chocolatey', 'bin')
+      path.join(process.env.SCOOP_GLOBAL ?? path.join(prog, 'scoop'), 'shims'),
+      path.join(prog, 'chocolatey', 'bin')
     ]
   }
   return [
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    '/opt/local/bin',
-    cargo,
-    path.join(home, '.local', 'bin'),
-    '/usr/bin',
-    '/snap/bin',
-    path.join(home, '.nix-profile', 'bin'),
-    '/run/current-system/sw/bin'
+    '/opt/homebrew/bin', '/usr/local/bin', '/opt/local/bin', cargo,
+    path.join(home, '.local', 'bin'), '/usr/bin', '/snap/bin',
+    path.join(home, '.nix-profile', 'bin'), '/run/current-system/sw/bin'
   ]
 }
 
 async function isExecutable(file) {
   try {
     if (!(await stat(file)).isFile()) return false
-    if (!isWindows) await access(file, constants.X_OK)
+    if (!isWin) await access(file, constants.X_OK)
     return true
   } catch {
     return false
   }
 }
 
-/**
- * `typstPath` may be empty, the executable itself, or a folder containing it.
- * @returns {Promise<{ typst: string | null, configured: string }>}
- */
 export async function detectTypst(typstPath = '') {
   const configured = String(typstPath ?? '').trim()
   const candidates = []
   if (configured) {
     const given = configured.startsWith('~') ? path.join(home, configured.slice(1)) : configured
     candidates.push(given, path.join(given, EXE))
-    if (isWindows && !path.extname(given)) candidates.push(`${given}.exe`)
+    if (isWin && !path.extname(given)) candidates.push(`${given}.exe`)
   }
-  const pathDirs = String(process.env.PATH ?? process.env.Path ?? '').split(path.delimiter).filter(Boolean)
+  const pathDirs = String(process.env.PATH ?? process.env.Path ?? '')
+    .split(path.delimiter)
+    .filter(Boolean)
   for (const dir of [...pathDirs, ...knownBinDirs()]) candidates.push(path.join(dir, EXE))
   for (const file of new Set(candidates)) {
     if (await isExecutable(file)) return { typst: file, configured }
@@ -66,14 +56,15 @@ export async function detectTypst(typstPath = '') {
   return { typst: null, configured }
 }
 
-/** The usual install command on this platform. */
 export function installCommand() {
-  if (process.platform === 'win32') return 'winget install Typst.Typst'
+  if (isWin) return 'winget install Typst.Typst'
   return process.platform === 'darwin' ? 'brew install typst' : 'cargo install --locked typst-cli'
 }
 
-/** The error shown in place of a build when no `typst` executable was found. */
 export function missingTypstMessage(configured) {
-  const where = configured ? `Typst not found at “${configured}” or on PATH.` : 'Typst not found.'
-  return `${where} Install it (${installCommand()}) or set “Typst executable path” in the plugin settings, then choose Recompile.`
+  const where = configured
+    ? `Typst not found at “${configured}” or on PATH.`
+    : 'Typst not found.'
+  return `${where} Install it (${installCommand()}) or set “Typst executable path”`
+    + ' in the plugin settings, then choose Recompile.'
 }
