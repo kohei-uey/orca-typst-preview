@@ -282,6 +282,8 @@ async function readBib(file, read) {
     }
     entries.push({
       key: match[2],
+      file,
+      line: lineAt(text, match.index),
       type,
       title: field('title'),
       author: field('author'),

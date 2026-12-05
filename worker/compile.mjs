@@ -5,7 +5,7 @@ import { copyFile, link, mkdir, readdir, realpath, rm, symlink, writeFile } from
 import path from 'node:path'
 import { parseDiagnostics } from './diagnostics.mjs'
 import { inside, pathKey } from './discover.mjs'
-import { missingTypstMessage } from './tools.mjs'
+import { installCommand, missingTypstMessage } from './tools.mjs'
 
 const BUILD_TIMEOUT_MS = 120_000
 const LOG_TAIL_CHARS = 16 * 1024
@@ -110,7 +110,8 @@ export async function compileDocument(options) {
 
   if (!options.typst) {
     const message = missingTypstMessage(options.configuredPath)
-    return finish({ issues: [{ severity: 'error', file: null, line: null, column: null, message, hints: [] }], logTail: message })
+    const issue = { severity: 'error', file: null, line: null, column: null, message, hints: [], code: 'typst-missing', install: installCommand() }
+    return finish({ issues: [issue], logTail: message })
   }
 
   // Unsaved text outside `--root` cannot be read by typst anyway.

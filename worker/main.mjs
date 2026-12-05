@@ -163,7 +163,7 @@ export default async function activate(orca) {
       rev: build.pdf?.rev ?? 0,
       pdfSize: build.pdf?.bytes.length ?? 0,
       chunks: build.pdf ? Math.ceil(build.pdf.bytes.length / CHUNK_BYTES) : 0,
-      result: r && { ok: r.ok, produced: r.produced, durationMs: r.durationMs, issues: r.issues }
+      result: r && { ok: r.ok, produced: r.produced, durationMs: r.durationMs, issues: r.issues, logTail: r.logTail.slice(-8000) }
     }
   }
 

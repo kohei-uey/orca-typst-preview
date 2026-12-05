@@ -66,14 +66,14 @@ export async function detectTypst(typstPath = '') {
   return { typst: null, configured }
 }
 
+/** The usual install command on this platform. */
+export function installCommand() {
+  if (process.platform === 'win32') return 'winget install Typst.Typst'
+  return process.platform === 'darwin' ? 'brew install typst' : 'cargo install --locked typst-cli'
+}
+
 /** The error shown in place of a build when no `typst` executable was found. */
 export function missingTypstMessage(configured) {
-  const install =
-    process.platform === 'win32'
-      ? 'winget install Typst.Typst'
-      : process.platform === 'darwin'
-        ? 'brew install typst'
-        : 'cargo install --locked typst-cli'
   const where = configured ? `Typst not found at “${configured}” or on PATH.` : 'Typst not found.'
-  return `${where} Install it (${install}) or set “Typst executable path” in the plugin settings, then choose Recompile.`
+  return `${where} Install it (${installCommand()}) or set “Typst executable path” in the plugin settings, then choose Recompile.`
 }
