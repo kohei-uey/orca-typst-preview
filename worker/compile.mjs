@@ -11,8 +11,8 @@ const BUILD_TIMEOUT_MS = 120_000
 const LOG_TAIL_CHARS = 16 * 1024
 const isWindows = process.platform === 'win32'
 
-/** The folder's real path; a missing folder (e.g. a wrong `rootDir` setting) is kept as is. */
-const canonical = (dir) => realpath(dir).catch(() => dir)
+/** The folder's real path; a missing folder is kept as is. */
+export const canonical = (dir) => realpath(dir).catch(() => dir)
 
 /** Runs typst; never rejects. `aborted` when `signal` stopped it. */
 function runTypst(command, args, { cwd, signal }) {
@@ -90,6 +90,22 @@ export async function prepareOverlay(baseDir, overlayDir, overlays, outDir) {
   }
 }
 
+/** Where the PDF of `root` goes in `outDir`. */
+export const pdfPathFor = (root, outDir) => path.join(outDir, path.basename(root).replace(/\.[^.]+$/, '.pdf'))
+
+/**
+ * typst's diagnostics, with paths relative to the main file's folder when inside the project.
+ * `effectiveRoot` is the shadow copy a build compiled instead of `realRoot`, if any.
+ */
+export function issuesFrom(output, { workDir, realRoot, effectiveRoot = realRoot }) {
+  return parseDiagnostics(output).map((issue) => {
+    if (!issue.file) return issue
+    let file = path.resolve(workDir, issue.file)
+    if (effectiveRoot !== realRoot && inside(file, effectiveRoot)) file = path.join(realRoot, path.relative(effectiveRoot, file))
+    return { ...issue, file: inside(file, realRoot) ? path.relative(workDir, file).split(path.sep).join('/') : file }
+  })
+}
+
 /**
  * @param {object} options
  * @param {string} options.root            absolute path of the main `.typ` file
@@ -105,7 +121,7 @@ export async function compileDocument(options) {
   const started = Date.now()
   const { root, typstRoot, outDir, overlayDir } = options
   const rootDir = path.dirname(root)
-  const pdfPath = path.join(outDir, path.basename(root).replace(/\.[^.]+$/, '.pdf'))
+  const pdfPath = pdfPathFor(root, outDir)
   const finish = (fields) => ({ ok: false, produced: false, aborted: false, pdfPath: null, issues: [], logTail: '', ...fields, durationMs: Date.now() - started })
 
   if (!options.typst) {
@@ -136,12 +152,7 @@ export async function compileDocument(options) {
   const run = await runTypst(options.typst, args, { cwd: workDir, signal: options.signal })
   if (run.aborted) return finish({ aborted: true })
 
-  const issues = parseDiagnostics(run.output).map((issue) => {
-    if (!issue.file) return issue
-    let file = path.resolve(workDir, issue.file)
-    if (effectiveRoot !== realRoot && inside(file, effectiveRoot)) file = path.join(realRoot, path.relative(effectiveRoot, file))
-    return { ...issue, file: inside(file, realRoot) ? path.relative(workDir, file).split(path.sep).join('/') : file }
-  })
+  const issues = issuesFrom(run.output, { workDir, realRoot, effectiveRoot })
   if (run.timedOut) {
     issues.unshift({ severity: 'error', file: null, line: null, column: null, message: `typst compile took longer than ${BUILD_TIMEOUT_MS / 1000} s and was stopped.`, hints: [] })
   } else if (run.code !== 0 && !issues.some((issue) => issue.severity === 'error')) {

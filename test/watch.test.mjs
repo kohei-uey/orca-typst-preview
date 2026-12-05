@@ -14,7 +14,7 @@ const work = await mkdtemp(path.join(os.tmpdir(), 'typst-preview-watch-'))
 process.env.LOCALAPPDATA = process.env.XDG_CACHE_HOME = path.join(work, 'cache')
 const { default: activate, deactivate } = await import('../worker/main.mjs')
 after(async () => {
-  deactivate()
+  await deactivate()
   await rm(work, { recursive: true, force: true })
 })
 
@@ -75,12 +75,26 @@ test('onSave (default): typing does not compile; saving a subfile and external d
   assert.match((await expectBuilds(4)).trigger, /changed on disk: refs\.bib/)
 })
 
-test('onSave: an editor update that lands after the save still rebuilds with the saved text', { skip }, async () => {
+test('onSave builds the saved files, not unsaved editor text, and an update after the save does not rebuild', { skip }, async () => {
   const { chapter, original, call, sessionId, expectBuilds } = await start('late-update', 'onSave')
   await call('typst.update', { sessionId, text: `${original}\n#undefined_thing\n` })
   await writeFile(chapter, `${original}\nSaved before the editor caught up.\n`)
-  assert.equal((await expectBuilds(2)).status, 'failed', 'the save built with the older unsaved text')
+  assert.equal((await expectBuilds(2)).status, 'ok', 'the save built the text on disk')
   await call('typst.update', { sessionId, text: `${original}\nSaved before the editor caught up.\n` })
+  await expectBuilds(2)
+})
+
+test('onSave: a save rebuilds through one long-lived typst watch', { skip }, async () => {
+  const { chapter, original, call, sessionId, expectBuilds } = await start('watch-errors', 'onSave')
+  await writeFile(chapter, `${original}\n#undefined_thing\n`)
+  const failed = await expectBuilds(2)
+  assert.equal(failed.status, 'failed')
+  const { state } = await call('typst.attach', { path: chapter, workspaceId: 'watch-errors', text: `${original}\n#undefined_thing\n` })
+  const error = state.result.issues.find((issue) => issue.severity === 'error')
+  assert.equal(error.file, 'chapter.typ', 'diagnostics map to project paths')
+  assert.equal(error.line, 5)
+  await call('typst.detach', { sessionId })
+  await writeFile(chapter, original)
   assert.equal((await expectBuilds(3)).status, 'ok')
 })
 
