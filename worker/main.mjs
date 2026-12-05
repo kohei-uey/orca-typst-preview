@@ -1,6 +1,8 @@
 // Typst Preview worker. The PDF and Editor | PDF custom editors open one session each; a session
 // belongs to the build of its main `.typ` document, which compiles the editors' current (possibly
-// unsaved) text over the project files with `typst compile` and streams the PDF back in chunks.
+// unsaved) text over the project files and streams the PDF back in chunks. In `onSave` mode a
+// long-lived `typst watch` builds the saved files; unsaved text (onType, Recompile) goes through
+// one `typst compile` each.
 //
 // Orca gives custom editors the document text but never its path, so `typst.attach` finds the
 // file by matching that text against the `.typ` files of the local workspaces.
@@ -13,6 +15,7 @@ import { compileDocument } from './compile.mjs'
 import { findMains, inside, pathKey, resolveRoot, samePath, scanTypst } from './discover.mjs'
 import { scanProject } from './project.mjs'
 import { detectTypst } from './tools.mjs'
+import { startWatch } from './watch.mjs'
 
 const CHUNK_BYTES = 600 * 1024 // 800 KiB of base64, inside the 1 MiB answer limit.
 const WAIT_MS = 25_000
@@ -35,13 +38,14 @@ const DEFAULTS = { compileMode: 'onSave', typstPath: '' }
 
 const hash = (text) => createHash('sha256').update(text).digest('hex')
 const coded = (code, message) => Object.assign(new Error(message), { code })
-/** @type {Set<() => void>} stops each activated worker's builds */
+/** @type {Set<() => Promise<unknown>>} stops each activated worker's builds */
 const stops = new Set()
 
 /** Orca awaits this before it stops the worker: close the watchers and cancel running builds. */
-export function deactivate() {
-  for (const stop of stops) stop()
+export async function deactivate() {
+  const stopping = [...stops].map((stop) => stop())
   stops.clear()
+  await Promise.all(stopping)
 }
 
 /** @param {import('orca/worker').OrcaWorkerApi} orca */
@@ -56,16 +60,21 @@ export default async function activate(orca) {
   let typst = await detectTypst(settings.typstPath)
   orca.log(`node ${process.version}; typst ${typst.typst ?? 'not found'}`)
   orca.settings.onDidChange(async () => {
-    const before = settings.typstPath
+    const before = settings
     settings = await readSettings()
-    if (settings.typstPath !== before) typst = await detectTypst(settings.typstPath)
+    if (settings.typstPath !== before.typstPath) typst = await detectTypst(settings.typstPath)
+    if (settings.typstPath === before.typstPath && settings.compileMode === before.compileMode) return
+    for (const build of builds.values()) {
+      stopWatch(build)
+      scheduleBuild(build, 0, 'settings changed')
+    }
   })
 
   /** @type {Map<string, any>} pathKey(main document) -> build */
   const builds = new Map()
   stops.add(() => {
     clearInterval(sweep)
-    for (const build of [...builds.values()]) dropBuild(build)
+    return Promise.all([...builds.values()].map((build) => dropBuild(build)))
   })
   /** @type {Map<string, any>} session id -> { id, file, build, lastSeen, jump } */
   const sessions = new Map()
@@ -205,6 +214,9 @@ export default async function activate(orca) {
       waiters: []
     }
     build.outDir = path.join(cacheDir, 'out')
+    build.watchDir = path.join(cacheDir, 'watch')
+    build.watch = null
+    build.watchFailed = false
     build.typstRoot = build.projectDir
     build.watcher = watch(build.projectDir, { recursive: true }, (_event, filename) => void diskChanged(build, filename ? String(filename) : ''))
     build.watcher.on('error', (error) => orca.log(`watch error: ${error.message}`))
@@ -212,13 +224,16 @@ export default async function activate(orca) {
     return build
   }
 
+  /** Resolves once its typst watch has exited. */
   function dropBuild(build) {
     clearTimeout(build.debounce)
     clearTimeout(build.linger)
     build.runAbort?.abort()
+    const exited = stopWatch(build)
     build.watcher.close()
     builds.delete(build.key)
     changed(build)
+    return exited
   }
 
   function scheduleBuild(build, delay, trigger) {
@@ -229,8 +244,69 @@ export default async function activate(orca) {
     }, delay)
   }
 
+  /** `typst watch` builds the saved files when unsaved text is not wanted in the PDF. */
+  const watching = (build) => !typing() && typst.typst && !build.watchFailed
+
+  function stopWatch(build) {
+    const exited = build.watch?.stop()
+    build.watch = null
+    return exited
+  }
+
+  /** Records a finished build, from `typst compile` or `typst watch`. */
+  async function finishBuild(build, result, trigger = build.trigger) {
+    if (result.produced) {
+      const bytes = await readFile(result.pdfPath).catch((error) => {
+        result = { ...result, ok: false, produced: false, issues: [...result.issues, { severity: 'error', file: null, line: null, column: null, message: `Could not read the PDF: ${error.message}`, hints: [] }] }
+        return null
+      })
+      if (bytes) build.pdf = { rev: ++pdfRev, bytes }
+    }
+    if (!builds.has(build.key)) return
+    build.result = result
+    build.status = !result.ok ? 'failed' : result.issues.length > 0 ? 'warnings' : 'ok'
+    orca.log(`${path.basename(build.root)}: ${build.status} in ${result.durationMs} ms, ${result.issues.length} issues (${trigger})`)
+    changed(build)
+  }
+
+  async function ensureWatch(build) {
+    if (build.watch) return
+    const watch = (build.watch = { stop: async () => {} })
+    const started = await startWatch({
+      root: build.root,
+      typstRoot: build.typstRoot,
+      typst: typst.typst,
+      outDir: build.watchDir,
+      onCompiling() {
+        build.status = 'compiling'
+        build.startedAt = Date.now()
+        changed(build)
+      },
+      onResult(result) {
+        void finishBuild(build, result, build.trigger)
+        build.trigger = 'watch'
+      },
+      onExit(output) {
+        if (build.watch === watch || build.watch === started) build.watch = null
+        // Fall back to one `typst compile` per build rather than restarting a typst that fails.
+        build.watchFailed = true
+        orca.log(`typst watch stopped: ${output.slice(-500)}`)
+        if (builds.has(build.key)) scheduleBuild(build, 0, 'typst watch stopped')
+      }
+    }).catch((error) => {
+      build.watchFailed = true
+      orca.log(`typst watch did not start: ${error.message}`)
+      return null
+    })
+    if (build.watch !== watch) started?.stop() // Stopped or replaced while starting.
+    else build.watch = started
+    if (!started && builds.has(build.key)) void runBuild(build)
+  }
+
   async function runBuild(build) {
     if (!builds.has(build.key)) return
+    // typst watch rebuilds by itself on every change on disk; only Recompile compiles unsaved text.
+    if (watching(build) && build.trigger !== 'recompile') return ensureWatch(build)
     if (build.compiling) {
       // Stale: stop it, and build the newest text when it has stopped.
       build.queued = true
@@ -257,7 +333,6 @@ export default async function activate(orca) {
         overlays: build.compiled,
         signal: runAbort.signal
       })
-      if (result.produced) build.pdf = { rev: ++pdfRev, bytes: await readFile(result.pdfPath) }
     } catch (error) {
       result = {
         ok: false,
@@ -271,12 +346,7 @@ export default async function activate(orca) {
     build.compiling = false
     build.runAbort = null
     if (!builds.has(build.key)) return
-    if (!result.aborted) {
-      build.result = result
-      build.status = !result.ok ? 'failed' : result.issues.length > 0 ? 'warnings' : 'ok'
-      orca.log(`${path.basename(build.root)}: ${build.status} in ${result.durationMs} ms, ${result.issues.length} issues (${build.trigger})`)
-      changed(build)
-    }
+    if (!result.aborted) await finishBuild(build, result)
     if (build.queued) void runBuild(build)
   }
 
@@ -305,6 +375,10 @@ export default async function activate(orca) {
         build.saved.set(full, disk)
         if (build.compiled.get(full) === disk) return
       } else build.saved.delete(full)
+    }
+    if (build.watch) {
+      build.trigger = `changed on disk: ${name}` // typst watch builds it; this names the build.
+      return
     }
     scheduleBuild(build, DEBOUNCE_MS, `changed on disk: ${name}`)
   }
