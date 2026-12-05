@@ -74,8 +74,6 @@ export function missingTypstMessage(configured) {
       : process.platform === 'darwin'
         ? 'brew install typst'
         : 'cargo install --locked typst-cli'
-  const where = configured
-    ? `“Typst executable path” (${configured}) is not a typst executable, and none was found on PATH.`
-    : 'Typst was not found on PATH or in the usual install folders.'
-  return `${where} Install it (${install}) or set “Typst executable path” in the plugin settings, then press Recompile.`
+  const where = configured ? `Typst not found at “${configured}” or on PATH.` : 'Typst not found.'
+  return `${where} Install it (${install}) or set “Typst executable path” in the plugin settings, then choose Recompile.`
 }

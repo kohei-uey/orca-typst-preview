@@ -17,7 +17,7 @@ const BARE_DIAG = /^(error|warning):\s+(.*)$/i
 
 /**
  * @param {string} output  stderr from `typst compile`
- * @returns {{ severity: 'error' | 'warning', file: string | null, line: number | null, column: number | null, message: string }[]}
+ * @returns {{ severity: 'error' | 'warning', file: string | null, line: number | null, column: number | null, message: string, hints: string[] }[]}
  */
 export function parseDiagnostics(output) {
   const issues = []
@@ -34,12 +34,12 @@ export function parseDiagnostics(output) {
       const message = short[5].trim()
       const last = issues[issues.length - 1]
       if (kind === 'hint' || kind === 'help') {
-        if (last && last.file === file && last.line === lineNum) last.message += ` (hint: ${message})`
+        if (last && last.file === file && last.line === lineNum) last.hints.push(message)
         continue
       }
-      issue = { severity: kind, file: file === '<stdin>' ? null : file, line: lineNum, column: Number(short[3]), message }
+      issue = { severity: kind, file: file === '<stdin>' ? null : file, line: lineNum, column: Number(short[3]), message, hints: [] }
     } else {
-      issue = { severity: bare[1].toLowerCase(), file: null, line: null, column: null, message: bare[2].trim() }
+      issue = { severity: bare[1].toLowerCase(), file: null, line: null, column: null, message: bare[2].trim(), hints: [] }
     }
     const key = `${issue.severity}|${issue.file}|${issue.line}|${issue.column}|${issue.message}`
     if (seen.has(key) || issues.length >= MAX_ISSUES) continue

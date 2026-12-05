@@ -31,7 +31,7 @@ async function start(name, compileMode) {
       const done = /: (ok|warnings|failed) in .*\((.*)\)$/.exec(line)
       if (done) builds.push({ status: done[1], trigger: done[2] })
     },
-    settings: { get: async () => ({ compileMode, debounceMs: 50, outDir: '.out' }), onDidChange: () => {} },
+    settings: { get: async () => ({ compileMode }), onDidChange: () => {} },
     host: {
       call: async (method) => {
         if (method === 'workspace.list') return { workspaces: [{ id: name, name, path: dir }] }
@@ -95,10 +95,9 @@ test('onType: typing compiles, and saving that already-compiled text does not re
   assert.match((await expectBuilds(3)).trigger, /changed on disk/)
 })
 
-test('manual: only Recompile builds, using the unsaved editor text', { skip }, async () => {
-  const { dir, original, call, sessionId, expectBuilds } = await start('manual', 'manual')
+test('Recompile builds the unsaved editor text in onSave mode', { skip }, async () => {
+  const { original, call, sessionId, expectBuilds } = await start('recompile', 'onSave')
   await call('typst.update', { sessionId, text: `${original}\n#undefined_thing\n` })
-  await writeFile(path.join(dir, 'main.typ'), `${await readFile(path.join(dir, 'main.typ'), 'utf8')}\nFrom an agent.\n`)
   await expectBuilds(1)
   await call('typst.compile', { sessionId })
   const build = await expectBuilds(2)

@@ -23,20 +23,11 @@
       {
         "key": "compileMode",
         "title": "When to compile",
-        "description": "On save (like typst watch): rebuild when you save or any project file changes on disk. As you type: also rebuild after each pause in typing. Manual: only on Recompile (Ctrl+Enter). A view always builds when it opens without a PDF.",
+        "description": "On save (like typst watch): rebuild when you save or any project file changes on disk. As you type: also rebuild after each pause in typing. Recompile (Ctrl+Enter) always builds.",
         "type": "string",
         "default": "onSave",
-        "enum": ["onSave", "onType", "manual"],
-        "enumLabels": ["On save", "As you type", "Manual"]
-      },
-      {
-        "key": "debounceMs",
-        "title": "Delay before compiling (ms)",
-        "description": "How long to wait after the last change (save, disk change or typing) before compiling.",
-        "type": "integer",
-        "default": 250,
-        "minimum": 0,
-        "maximum": 10000
+        "enum": ["onSave", "onType"],
+        "enumLabels": ["On save", "As you type"]
       },
       {
         "key": "typstPath",
@@ -46,33 +37,6 @@
         "default": "",
         "placeholder": "typst",
         "maxLength": 500
-      },
-      {
-        "key": "rootDir",
-        "title": "Project root (--root)",
-        "description": "Project root folder passed to typst --root, either absolute or relative to the workspace (or document folder). Leave empty to use the workspace root when available, else the document folder.",
-        "type": "string",
-        "default": "",
-        "placeholder": ".",
-        "maxLength": 500
-      },
-      {
-        "key": "fontPath",
-        "title": "Extra font folders (--font-path)",
-        "description": "Additional folders searched for fonts (separated by ; on Windows or : on macOS/Linux). Relative paths resolve from the project root.",
-        "type": "string",
-        "default": "",
-        "placeholder": "fonts",
-        "maxLength": 500
-      },
-      {
-        "key": "outDir",
-        "title": "Output folder",
-        "description": "Folder for the compiled PDF, relative to the main .typ file. Empty keeps it in Orca's cache so the project stays clean.",
-        "type": "string",
-        "default": "",
-        "placeholder": "build",
-        "maxLength": 200
       }
     ],
     "customEditors": [

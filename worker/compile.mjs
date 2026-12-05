@@ -90,15 +90,6 @@ export async function prepareOverlay(baseDir, overlayDir, overlays, outDir) {
   }
 }
 
-/** Splits the `fontPath` setting into absolute folders. */
-export function parseFontPaths(setting, baseDir) {
-  return String(setting ?? '')
-    .split(isWindows ? ';' : ':')
-    .map((entry) => entry.trim())
-    .filter(Boolean)
-    .map((entry) => path.resolve(baseDir, entry))
-}
-
 /**
  * @param {object} options
  * @param {string} options.root            absolute path of the main `.typ` file
@@ -108,7 +99,6 @@ export function parseFontPaths(setting, baseDir) {
  * @param {string} options.outDir          folder of the output PDF
  * @param {string} options.overlayDir      folder for the shadow copy with unsaved text
  * @param {Map<string, string>} [options.overlays] unsaved buffers (absolute path -> text)
- * @param {string} [options.fontPath]      the `fontPath` setting
  * @param {AbortSignal} [options.signal]
  */
 export async function compileDocument(options) {
@@ -120,7 +110,7 @@ export async function compileDocument(options) {
 
   if (!options.typst) {
     const message = missingTypstMessage(options.configuredPath)
-    return finish({ issues: [{ severity: 'error', file: null, line: null, column: null, message }], logTail: message })
+    return finish({ issues: [{ severity: 'error', file: null, line: null, column: null, message, hints: [] }], logTail: message })
   }
 
   // Unsaved text outside `--root` cannot be read by typst anyway.
@@ -139,7 +129,6 @@ export async function compileDocument(options) {
 
   await mkdir(outDir, { recursive: true })
   const args = ['compile', '--diagnostic-format', 'short', '--root', effectiveRoot]
-  for (const dir of parseFontPaths(options.fontPath, typstRoot)) args.push('--font-path', dir)
   args.push(input, pdfPath)
 
   // typst writes the PDF only when the document compiles, so a failed build keeps the last one.
@@ -153,9 +142,9 @@ export async function compileDocument(options) {
     return { ...issue, file: inside(file, realRoot) ? path.relative(workDir, file).split(path.sep).join('/') : file }
   })
   if (run.timedOut) {
-    issues.unshift({ severity: 'error', file: null, line: null, column: null, message: `typst compile took longer than ${BUILD_TIMEOUT_MS / 1000} s and was stopped.` })
+    issues.unshift({ severity: 'error', file: null, line: null, column: null, message: `typst compile took longer than ${BUILD_TIMEOUT_MS / 1000} s and was stopped.`, hints: [] })
   } else if (run.code !== 0 && !issues.some((issue) => issue.severity === 'error')) {
-    issues.unshift({ severity: 'error', file: null, line: null, column: null, message: run.output.trim().slice(-2000) || `typst compile exited with code ${run.code}.` })
+    issues.unshift({ severity: 'error', file: null, line: null, column: null, message: run.output.trim().slice(-2000) || `typst compile exited with code ${run.code}.`, hints: [] })
   }
   const produced = run.code === 0
   return finish({

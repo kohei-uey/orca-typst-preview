@@ -8,9 +8,8 @@ const MAX_DEPTH = 6
 const MAX_ENTRIES = 20000
 const MAX_DOCS = 300
 
-// Optional magic comment at the top of an included `.typ` file:
-// `// !typst root = ../main.typ` or `// typst-root: ../main.typ`
-const MAGIC_ROOT = /^\s*\/\/\s*(?:!\s*typst\s+root\s*=|typst-root\s*:)\s*(.+?)\s*$/im
+// Optional magic comment at the top of an included `.typ` file: `// typst-root: ../main.typ`
+const MAGIC_ROOT = /^\s*\/\/\s*typst-root\s*:\s*(.+?)\s*$/im
 // `#include "x.typ"`, `#import "x.typ": a`, `include("x.typ")` in code blocks.
 const FILE_REF = /(?<![\w-])(?:include|import)\s*\(?\s*"([^"\n]+)"/g
 

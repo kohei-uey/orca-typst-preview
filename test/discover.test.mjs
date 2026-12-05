@@ -24,7 +24,7 @@ test('scanTypst finds .typ files and skips hidden/build directories', async () =
   }
 })
 
-test('resolveRoot follows // !typst root = ... magic comments and defaults to the file itself', async () => {
+test('resolveRoot follows // typst-root: magic comments and defaults to the file itself', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'otp-root-'))
   try {
     await mkdir(path.join(dir, 'chapters'), { recursive: true })
@@ -32,7 +32,7 @@ test('resolveRoot follows // !typst root = ... magic comments and defaults to th
     const ch1 = path.join(dir, 'chapters', 'ch1.typ')
     const standalone = path.join(dir, 'chapters', 'standalone.typ')
     await writeFile(main, '= Main')
-    await writeFile(ch1, '// !typst root = ../main.typ\n== Chapter 1')
+    await writeFile(ch1, '// typst-root: ../main.typ\n== Chapter 1')
     await writeFile(standalone, '= Standalone')
     await writeFile(path.join(dir, 'chapters', 'ch2.typ'), '// typst-root: ../main.typ\n== Chapter 2')
     assert.deepEqual(await resolveRoot(ch1), { root: main, via: 'comment' })

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { test } from 'node:test'
-import { bibText, countWords, labelContext, scanProject, stripCommentsAndRaw } from '../worker/project.mjs'
+import { bibText, labelContext, scanProject, stripCommentsAndRaw } from '../worker/project.mjs'
 
 const rootDir = fileURLToPath(new URL('./fixtures/project/', import.meta.url))
 const root = path.join(rootDir, 'main.typ')
@@ -74,18 +74,6 @@ test('strips line comments, nested block comments and raw code blocks while keep
 test('labelContext handles heading on preceding line', () => {
   const text = '== Results\n<sec:results>\nSome text.'
   assert.equal(labelContext(text, text.indexOf('<sec:results>')), 'heading: Results')
-})
-
-test('word count skips comments, math, and #set rules, and counts Japanese text', () => {
-  const text = [
-    '#set text(size: 11pt)',
-    '// ignored comment words',
-    '= Title',
-    'One two three $x + y$ four.',
-    '日本語テスト'
-  ].join('\n')
-  // Title(1) + One(2) + two(3) + three(4) + four(5) + 日本語テスト(6 chars) = 11
-  assert.equal(countWords([text]), 11)
 })
 
 test('bibText normalizes TeX accents in .bib files', () => {

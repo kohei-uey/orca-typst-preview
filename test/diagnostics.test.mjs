@@ -22,7 +22,7 @@ test('parses Typst short diagnostics with Windows verbatim paths, spaces and Uni
   assert.equal(issues[0].line, 4)
   assert.equal(issues[0].column, 2)
   assert.match(issues[0].message, /unknown variable: foo/)
-  assert.match(issues[0].message, /hint: did you mean/)
+  assert.deepEqual(issues[0].hints, ['did you mean `for`?'])
 
   assert.equal(issues[1].severity, 'warning')
   assert.equal(issues[1].file, 'C:\\Users\\me\\日本語 フォルダ\\main.typ')
