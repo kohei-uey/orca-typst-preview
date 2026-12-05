@@ -43,6 +43,7 @@
       {
         "id": "split",
         "title": "Editor | PDF",
+        "icon": "docs/icon-split.png",
         "extensions": [
           ".typ"
         ],
@@ -53,6 +54,7 @@
       {
         "id": "pdf",
         "title": "PDF",
+        "icon": "docs/icon-pdf.png",
         "extensions": [
           ".typ"
         ],
